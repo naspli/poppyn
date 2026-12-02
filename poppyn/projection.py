@@ -9,6 +9,7 @@ GEOGRAPHIC = "geographic"
 EQUAL_AREA = "equal-area"
 EQUAL_AREA_CRS = "EPSG:6933"
 EQUAL_EARTH = "equal-earth"
+LAMBERT_AZIMUTHAL = "lambert-azimuthal"
 
 _SEMI_MAJOR_METRES = 6_378_137
 _FLATTENING = 1 / 298.257223563
@@ -44,6 +45,79 @@ _A1, _A2, _A3, _A4 = 1.340264, -0.081106, 0.000893, 0.003796
 _SIN_60 = math.sqrt(3) / 2
 _POLAR_Q = float(authalic_q(90))
 _AUTHALIC_RADIUS = _SEMI_MAJOR_METRES * math.sqrt(_POLAR_Q / 2)
+
+
+def _geodetic_latitude(sine_beta):
+    q = _POLAR_Q * np.clip(sine_beta, -1, 1)
+    latitude = np.arcsin(np.clip(sine_beta, -1, 1))
+    for _ in range(4):
+        sine = np.sin(latitude)
+        derivative = (2 * (1 - _ECCENTRICITY_SQUARED) * np.cos(latitude)
+                      / (1 - _ECCENTRICITY_SQUARED * sine**2)**2)
+        latitude += (q - authalic_q(np.rad2deg(latitude))) / derivative
+    return np.rad2deg(latitude)
+
+
+class LambertAzimuthal:
+    """A square Lambert Azimuthal Equal Area frame centred on a city."""
+
+    def __init__(self, longitude, latitude, half_size):
+        self.meridian = longitude
+        self.latitude = latitude
+        self.bounds = (-half_size, -half_size, half_size, half_size)
+        # EPSG method 9820. The axis factor gives true local scale on the ellipsoid.
+        self.sin_beta = float(authalic_q(latitude)) / _POLAR_Q
+        beta = math.asin(self.sin_beta)
+        self.cos_beta = math.cos(beta)
+        phi = math.radians(latitude)
+        m = math.cos(phi) / math.sqrt(1 - _ECCENTRICITY_SQUARED * math.sin(phi)**2)
+        self.axis_factor = _SEMI_MAJOR_METRES * m / (_AUTHALIC_RADIUS * self.cos_beta)
+
+        # Enclose the whole square in an authalic circle to bound the source search.
+        radius = math.hypot(half_size / self.axis_factor, half_size * self.axis_factor)
+        angle = 2 * math.asin(radius / (2 * _AUTHALIC_RADIUS))
+        south = max(-math.pi / 2, beta - angle)
+        north = min(math.pi / 2, beta + angle)
+        if north == math.pi / 2 or south == -math.pi / 2:
+            self.max_longitude_delta = 180
+        else:
+            self.max_longitude_delta = math.degrees(math.asin(math.sin(angle) / self.cos_beta))
+        self.geographic_bounds = (longitude - self.max_longitude_delta,
+                                  float(_geodetic_latitude(math.sin(south))),
+                                  longitude + self.max_longitude_delta,
+                                  float(_geodetic_latitude(math.sin(north))))
+
+    def project(self, longitude, q):
+        """Project longitude and the equal-area latitude coordinate authalic_q(latitude)."""
+        delta = np.deg2rad(longitude - self.meridian)
+        sin_beta = q / _POLAR_Q
+        cos_beta = np.sqrt(np.maximum(1 - sin_beta**2, 0))
+        cos_delta = np.cos(delta)
+        scale = _AUTHALIC_RADIUS * np.sqrt(2 / (1 + self.sin_beta * sin_beta
+                                                 + self.cos_beta * cos_beta * cos_delta))
+        x = scale * self.axis_factor * cos_beta * np.sin(delta)
+        y = scale / self.axis_factor * (self.cos_beta * sin_beta - self.sin_beta * cos_beta * cos_delta)
+        return x, y
+
+    def inverse(self, x, y):
+        x = x / self.axis_factor
+        y = y * self.axis_factor
+        radius_squared = (x*x + y*y) / (4 * _AUTHALIC_RADIUS**2)
+        cos_angle = 1 - 2 * radius_squared
+        sin_over_radius = np.sqrt(1 - radius_squared) / _AUTHALIC_RADIUS
+        sin_beta = cos_angle * self.sin_beta + y * sin_over_radius * self.cos_beta
+        longitude = self.meridian + np.rad2deg(np.arctan2(x * sin_over_radius,
+                                 cos_angle * self.cos_beta - y * sin_over_radius * self.sin_beta))
+        return longitude, _geodetic_latitude(sin_beta)
+
+    def metadata(self):
+        return {
+            "crs": (f"+proj=laea +lon_0={self.meridian:.16g} +lat_0={self.latitude:.16g} "
+                    "+datum=WGS84 +units=m +type=crs"),
+            "centralMeridian": self.meridian,
+            "centreLatitude": self.latitude,
+            "projectedBounds": self.bounds,
+        }
 
 
 def _equal_earth_y(theta):

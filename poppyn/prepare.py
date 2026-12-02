@@ -15,20 +15,20 @@ import numpy as np
 from . import lakes
 from .basemap import Basemap
 from .cache import ArrayCache, cache_key, file_digest
+from .cities import CITY_HALF_SIZE_KM, find_city
 from .output import catalogue_stage, publish_catalogue, write_json
 from .population import Population, levels_for_source, read_population
-from .projection import EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, EqualEarth, equal_area_bounds
+from .projection import (
+    EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
+    EqualEarth, LambertAzimuthal, equal_area_bounds,
+)
 from .redistribution import child_blocks, round_marks, settle
 from .render import MAP_FILENAME, annotate, binary_image, heatmap_image, write_map, write_tiles
+from .sources import DEFAULT_SOURCE, require_worldpop_source, source_credit
 from .statics import WORLD_SLICES
 
 
-DEFAULT_SOURCE = Path("data/raw/global_pop_2025_CN_1km_R2025A_v1.tif")
 DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
-SOURCE_CREDITS = {
-    DEFAULT_SOURCE.name: "WorldPop Global2 (2025), R2025A v1 · DOI 10.5258/SOTON/WP00845 · CC BY 4.0",
-    "ppp_2020_1km_Aggregated.tif": "WorldPop 2020 DOI 10.5258/SOTON/WP00647 · CC BY 4.0",
-}
 SLICE_TITLES = {
     "us": "US", "useastcoast": "US East Coast", "us-west": "US West", "fareast": "Far East", "eastasia": "East Asia",
     "central-america-caribbean": "Central America and the Caribbean", "kanto": "Kantō",
@@ -128,9 +128,9 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
 
 
 def generate(source, output, levels, *, tile_width=None, slice_name="world", slice_window=None,
-             projection=GEOGRAPHIC, annotated=False, raw=False, cache_dir=None, force_rerun=False,
-             report_path=None, **solver_options):
-    if slice_window is not None and (not slice_name or slice_name == "world"):
+             slice_bounds=None, slice_title=None, projection=GEOGRAPHIC, azimuthal=None, annotated=False, raw=False,
+             cache_dir=None, force_rerun=False, report_path=None, **solver_options):
+    if (slice_window is not None or slice_bounds is not None) and (not slice_name or slice_name == "world"):
         raise ValueError("custom slices require a name")
     output = output.parent.resolve() / output.name
     if report_path is not None:
@@ -139,20 +139,22 @@ def generate(source, output, levels, *, tile_width=None, slice_name="world", sli
             raise ValueError("report path must differ from the catalogue directory")
     with catalogue_stage(output, report_path, raw=raw) as staged:
         report = render_catalogue(staged, source, levels, tile_width, slice_name, slice_window,
-                                  projection, annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options)
+                                  projection, annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options,
+                                  slice_bounds=slice_bounds, slice_title=slice_title, azimuthal=azimuthal)
         publish_catalogue(staged, output, report, report_path)
         return report
 
 
 def render_catalogue(staged, source, levels, tile_width, slice_name, slice_window, projection,
-                     annotated, raw, cache, solver_options):
+                     annotated, raw, cache, solver_options, *, slice_bounds=None, slice_title=None, azimuthal=None):
     start = monotonic()
-    region_bounds = WORLD_SLICES.get(slice_name)
+    region_bounds = slice_bounds or WORLD_SLICES.get(slice_name)
     population_key = binary_key = ""
     if cache.directory is not None:
         code = Path(__file__).parent
         population_key = cache_key(
             file_digest(source), slice_window, region_bounds, projection,
+            None if azimuthal is None else azimuthal.metadata(),
             [level.metadata() for level in levels], np.__version__, version("tifffile"), version("imagecodecs"),
             file_digest(code / "population.py"), file_digest(code / "projection.py"),
             file_digest(code / "statics.py"), file_digest(Path(__file__)),
@@ -164,10 +166,11 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
             binary_key = cache_key(population_key, options, file_digest(Path(gpu)) if gpu else "numpy",
                                    file_digest(code / "redistribution.py"))
     population = population_for_run(source, levels, cache, population_key, slice_name=slice_name,
-                                    slice_window=slice_window, projection=projection)
+                                    slice_window=slice_window, slice_bounds=slice_bounds, projection=projection,
+                                    azimuthal=azimuthal)
     west, _, east, _ = population.bounds
     earth = EqualEarth(population.bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None
-    wrap_x = earth is None and math.isclose(east - west, 360, abs_tol=0.0001)
+    wrap_x = earth is None and azimuthal is None and math.isclose(east - west, 360, abs_tol=0.0001)
     report = {
         "slice": slice_name,
         "sourceFile": source.name,
@@ -186,16 +189,21 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
     tiles_directory = staged / f"tiles_{tile_width}"
     manifest = {"version": 3, "tileSize": tile_width, "bounds": population.bounds, "levels": []}
     projection_metadata = {}
+    projection_name = "Cylindrical equal-area"
     if projection == EQUAL_AREA:
         projection_metadata = {"crs": EQUAL_AREA_CRS, "projectedBounds": equal_area_bounds(population.bounds)}
     elif earth is not None:
         projection_metadata = earth.metadata()
+        projection_name = "Equal Earth"
+    elif azimuthal is not None:
+        projection_metadata = azimuthal.metadata()
+        projection_name = "Lambert Azimuthal Equal Area"
     manifest.update(projection_metadata)
     report.update(projection_metadata)
     if raw:
         manifest.update(kind="raw", colourScale="log1p")
-    name = area_title(slice_name) if slice_name != "world" else "the World"
-    basemap = Basemap(population.bounds, projection, earth)
+    name = slice_title or (area_title(slice_name) if slice_name != "world" else "the World")
+    basemap = Basemap(population.bounds, projection, earth, azimuthal=azimuthal)
 
     for split, (level, (counts, land)) in enumerate(zip(levels, population.grids)):
         metadata = level.metadata()
@@ -234,8 +242,8 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
             if annotated:
                 cover = annotate(image, title, subtitle, lines, population.bounds,
                                  projected_bounds=projection_metadata.get("projectedBounds"),
-                                 projection_name="Equal Earth" if earth is not None else "Cylindrical equal-area",
-                                 source_credit="Population estimates from " +SOURCE_CREDITS.get(source.name))
+                                 projection_name=projection_name,
+                                 source_credit=source_credit(source))
             write_map(staged / MAP_FILENAME, cover, raw=raw)
         report["levels"].append({**metadata, **audit, "tiles": tile_count, "tileBytes": bytes_written})
     if tile_width is not None:
@@ -245,8 +253,8 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", nargs="?", type=Path, default=DEFAULT_SOURCE,
-                        help="WorldPop population GeoTIFF (default: %(default)s)")
+    parser.add_argument("source", nargs="?", type=Path,
+                        help=f"explicit WorldPop GeoTIFF path (default: {DEFAULT_SOURCE})")
     parser.add_argument("output", nargs="?", type=Path,
                         help="output directory override (default: a named run under data/output/v3)")
     engine = parser.add_mutually_exclusive_group()
@@ -254,12 +262,14 @@ def main():
                         help="path to the compiled Mojo executable (default: %(default)s)")
     engine.add_argument("--cpu", action="store_true", help="use NumPy instead of the GPU")
     parser.add_argument("--slice", dest="slice_name",
-                        help=f"world, a named slice ({', '.join(WORLD_SLICES)}), or a name for --slice-idx")
+                        help=f"world, a city, a named region ({', '.join(WORLD_SLICES)}), or a name for --slice-idx")
     parser.add_argument("--slice-idx", dest="slice_window", type=int, nargs=4,
                         metavar=("TOP", "BOTTOM", "LEFT", "RIGHT"), help="custom half-open source window")
+    parser.add_argument("--resolution", choices=("1km", "100m"),
+                        help="WorldPop source resolution (default: 1km; 100m requires a city)")
     parser.add_argument("--width", "--max-width", type=int, required=True, help="width of the map in pixels")
-    parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH), default=GEOGRAPHIC,
-                        help="map grid (default: %(default)s)")
+    parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH, LAMBERT_AZIMUTHAL),
+                        default=GEOGRAPHIC, help="map grid (lambert-azimuthal is for cities; default: %(default)s)")
     parser.add_argument("--tile-width", type=int, help="also export tiles of this size at multiple zoom steps")
     parser.add_argument("--pop-target", type=int, required=True, help="people represented by one bright pixel")
     parser.add_argument("--annotated", action="store_true", help="draw a title and credits on the map")
@@ -273,11 +283,16 @@ def main():
                         help="allowed change in the population total, in bright pixels' worth of people")
     parser.add_argument("--report", type=Path, help="write population accounting and timing as JSON")
     args = vars(parser.parse_args())
+    resolution = args.pop("resolution")
+    if resolution is not None and args["source"] is not None:
+        parser.error("use either --resolution to select a WorldPop file or an explicit GeoTIFF path")
     cpu = args.pop("cpu")
     if args["raw"] or cpu:
         args["gpu"] = None
-    name = re.sub(r"\s+", "-", (args["slice_name"] or "").strip().lower())
+    query = (args["slice_name"] or "").strip()
+    name = re.sub(r"\s+", "-", query.lower())
     window = args["slice_window"]
+    city = None
     if window is not None:
         if not re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) or len(name) > 64:
             parser.error("--slice-idx requires a --slice name of up to 64 letters, digits, spaces, hyphens or underscores")
@@ -286,8 +301,31 @@ def main():
         top, bottom, left, right = window
         if not (0 <= top < bottom and 0 <= left < right):
             parser.error("--slice-idx requires non-negative, increasing row and column indices")
-    elif name and name not in ("world", *WORLD_SLICES):
-        parser.error(f"unknown slice {name!r}; provide --slice-idx for a custom window")
+    elif name:
+        name = next((key for key, title in SLICE_TITLES.items()
+                     if name == title.lower().replace(" ", "-")), name)
+        if name not in ("world", *WORLD_SLICES):
+            try:
+                city = find_city(query)
+            except (ValueError, OSError) as error:
+                parser.error(str(error))
+            name = city.slug
+            if args["projection"] == LAMBERT_AZIMUTHAL:
+                args["azimuthal"] = LambertAzimuthal(city.longitude, city.latitude, CITY_HALF_SIZE_KM * 1000)
+            else:
+                args["slice_bounds"] = city.bounds()
+            args["slice_title"] = city.label
+            print(f"Matched {city.label} ({city.latitude:.3f}°, {city.longitude:.3f}°). "
+                  f"Selecting about {CITY_HALF_SIZE_KM} km in each direction.", flush=True)
+    if args["projection"] == LAMBERT_AZIMUTHAL and "azimuthal" not in args:
+        parser.error("--projection lambert-azimuthal requires a city name in --slice")
+    if args["source"] is None:
+        try:
+            args["source"] = require_worldpop_source(resolution or "1km", city)
+        except ValueError as error:
+            parser.error(str(error))
+        except OSError as error:
+            parser.exit(1, f"{error}\n")
     args["slice_name"] = name or "world"
     tile_width = args["tile_width"]
     width = args.pop("width")
@@ -296,13 +334,16 @@ def main():
     if args["output"] is None:
         prefix = "raw_" if args["raw"] else ""
         suffix = "" if args["projection"] == GEOGRAPHIC else f"_{args['projection']}"
+        if resolution == "100m":
+            suffix += "_100m"
         run_name = f"{prefix}{args['slice_name']}_{width}_{pop_target}{suffix}"
         args["output"] = Path("data/output/v3") / run_name
 
     output = args["output"].parent.resolve() / args["output"].name
     mode = "population heatmap" if args["raw"] else "binary population map"
     processor = (" on the GPU" if args["gpu"] else " on the CPU") if not args["raw"] else ""
-    print(f"Making a {width:,}-pixel-wide {mode} for {area_title(args['slice_name'])}{processor}.", flush=True)
+    title = args.get("slice_title") or area_title(args["slice_name"])
+    print(f"Making a {width:,}-pixel-wide {mode} for {title}{processor}.", flush=True)
     print(f"Output will be published to {output}", flush=True)
     try:
         gpu = args["gpu"]
@@ -311,7 +352,8 @@ def main():
                              "Run 'pixi run --locked build-gpu' to build the default, or use --cpu.")
         args["levels"] = levels_for_source(args["source"], width, pop_target, tile_width=tile_width,
                                            slice_name=args["slice_name"], slice_window=window,
-                                           projection=args["projection"])
+                                           slice_bounds=args.get("slice_bounds"), projection=args["projection"],
+                                           azimuthal=args.get("azimuthal"))
         generate(**args, cache_dir=Path("data/cache/v3"), report_path=report_path)
     except (ValueError, OSError, CalledProcessError) as error:
         parser.exit(1, f"Generation failed for {output}\n{error}\n")

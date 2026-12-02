@@ -17,10 +17,11 @@ import numpy as np
 from PIL import Image
 from tifffile import imwrite
 
+from poppyn.cities import find_city
 from poppyn.output import catalogue_stage
 from poppyn.population import Bins, Level, levels_for_source, read_population
 from poppyn.prepare import generate
-from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, equal_earth_parallel
+from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
 from poppyn.redistribution import gather, round_marks, settle
 from poppyn.render import LAND, MARK, OUTSIDE, WATER, annotate, binary_image, write_tiles
 
@@ -35,6 +36,45 @@ def write_population_tiff(path, counts, nodata="-9999", *, step=0.25, west=12, n
 
 
 class PopulationTests(TestCase):
+    def test_lambert_azimuthal_matches_epsg_reference(self):
+        projection = LambertAzimuthal(10, 52, 50_000)
+        # EPSG:9820 ETRS-LAEA worked example. GRS 80 and WGS 84 agree to a centimetre here.
+        expected_x = 3962799.45 - 4321000
+        expected_y = 2999718.85 - 3210000
+        x, y = projection.project(5, authalic_q(50))
+        self.assertAlmostEqual(x, expected_x, delta=0.01)
+        self.assertAlmostEqual(y, expected_y, delta=0.01)
+        longitude, latitude = projection.inverse(expected_x, expected_y)
+        self.assertAlmostEqual(longitude, 5, places=6)
+        self.assertAlmostEqual(latitude, 50, places=6)
+
+    def test_lambert_city_crop_preserves_population_on_both_sides_of_dateline(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "population.tif"
+            values = np.full((20, 3600), -9999, dtype=np.float32)
+            values[9, -2] = 20  # 179.8 to 179.9 E, west of the projection centre.
+            values[9, 0] = 30  # 180 to 179.9 W, east of the projection centre.
+            values[9, 20] = 100  # Outside the crop.
+            write_population_tiff(source, values, step=0.1, west=-180, north=1)
+            population = read_population(source, [Level(16, 16, 1)], azimuthal=LambertAzimuthal(179.9, 0, 50_000))
+        grid, land = population.grids[0]
+        self.assertEqual(population.population, 50)
+        self.assertEqual(grid[:, :8].sum(), 20)
+        self.assertEqual(grid[:, 8:].sum(), 30)
+        self.assertEqual(grid[~land].sum(), 0)
+
+    def test_city_lookup_distinguishes_namesakes_and_accepts_spelling_variants(self):
+        london = find_city("London")
+        self.assertEqual(london.country, "United Kingdom")
+        self.assertEqual(find_city("Londn"), london)
+        self.assertEqual(find_city("London, Ontario"), find_city("London, Canada"))
+        self.assertEqual(find_city("London, Ontario").country, "Canada")
+        self.assertEqual(find_city("Parsi"), find_city("Paris, France"))
+        self.assertEqual(find_city("Zurich").name, "Zürich")
+        self.assertEqual(find_city("New York").name, "New York City")
+        with self.assertRaisesRegex(ValueError, "no city match"):
+            find_city("London, Antarctica")
+
     def test_bin_boundaries_and_split_source(self):
         values = np.arange(1, 17, dtype=np.float32).reshape(4, 4)
         bins = Bins(values.shape, (2, 2))
@@ -202,6 +242,79 @@ class PopulationTests(TestCase):
 
 
 class OutputTests(TestCase):
+    def test_cli_prints_download_instructions_for_missing_worldpop_sources(self):
+        script = Path(__file__).resolve().parents[1] / "run_all.py"
+        command = [sys.executable, "-B", str(script), "--width", "29", "--pop-target", "1"]
+        with TemporaryDirectory() as directory:
+            for options, folder, filename in (
+                (["--slice", "Londn", "--resolution", "100m"], "GBR/v1/100m",
+                 "gbr_pop_2025_CN_100m_R2025A_v1.tif"),
+                (["--slice", "London, Ontario", "--resolution", "100m"], "CAN/v1/100m",
+                 "can_pop_2025_CN_100m_R2025A_v1.tif"),
+                (["--slice", "London"], "0_Mosaicked/v1/1km", "global_pop_2025_CN_1km_R2025A_v1.tif"),
+            ):
+                with self.subTest(options=options):
+                    result = subprocess.run([*command, *options], cwd=directory, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("mkdir -p data/raw", result.stderr)
+                    self.assertIn(f"--output data/raw/{filename}.part", result.stderr)
+                    self.assertIn(f"/2025/{folder}/constrained/{filename}", result.stderr)
+                    self.assertIn(f"mv data/raw/{filename}.part data/raw/{filename}", result.stderr)
+                    self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_cli_lambert_azimuthal_exports_same_square_crop_at_each_resolution(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "data/raw/gbr_pop_2025_CN_100m_R2025A_v1.tif"
+            source.parent.mkdir(parents=True)
+            report_path = root / "report.json"
+            write_population_tiff(source, np.ones((60, 60), dtype=np.float32),
+                                  step=0.05, west=-1.5, north=53)
+            script = Path(__file__).resolve().parents[1] / "run_all.py"
+            result = subprocess.run([sys.executable, "-B", str(script), "--slice", "London", "--resolution", "100m",
+                                     "--projection", "lambert-azimuthal", "--raw", "--width", "29",
+                                     "--tile-width", "16", "--pop-target", "1", "--report", str(report_path)],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(report_path.read_text())
+            self.assertEqual(report["sourceFile"], source.name)
+            self.assertEqual(report["projectedBounds"], [-50_000, -50_000, 50_000, 50_000])
+            self.assertAlmostEqual(report["centreLatitude"], 51.51, places=2)
+            self.assertAlmostEqual(report["centralMeridian"], -0.126, places=3)
+            # Near London a 0.05° cell is about 19.3 km², so a 10,000 km² crop holds about 518 people.
+            self.assertAlmostEqual(report["sourcePopulation"], 518, delta=2)
+            for level in report["levels"]:
+                self.assertEqual(level["width"], level["height"])
+                self.assertAlmostEqual(level["aggregatedPopulation"], report["sourcePopulation"])
+            output = root / "data/output/v3/raw_london-england-united-kingdom_29_1_lambert-azimuthal_100m"
+            with Image.open(output / "poppyn-map.png") as image:
+                self.assertEqual(image.size, (29, 29))
+            manifest = json.loads((output / "tiles_16/manifest.json").read_text())
+            self.assertEqual(manifest["crs"], report["crs"])
+            self.assertEqual(manifest["projectedBounds"], report["projectedBounds"])
+
+    def test_cli_city_slice_reads_the_window_centred_on_london(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "population.tif"
+            report_path = root / "report.json"
+            write_population_tiff(source, np.ones((60, 60), dtype=np.float32),
+                                  step=0.05, west=-1.5, north=53)
+            script = Path(__file__).resolve().parents[1] / "run_all.py"
+            result = subprocess.run([sys.executable, "-B", str(script), str(source),
+                                     "--slice", "Londn", "--raw", "--width", "29", "--pop-target", "1",
+                                     "--report", str(report_path)], cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Matched London, England, United Kingdom", result.stdout)
+            report = json.loads(report_path.read_text())
+            # London (51.51° N, 0.13° W) needs about 0.45° of latitude and
+            # 0.72° of longitude on each side at this scale.
+            self.assertEqual(report["sourceWindow"], [20, 39, 13, 42])
+            self.assertAlmostEqual(report["sourcePopulation"], 551)
+            image_path = root / "data/output/v3/raw_london-england-united-kingdom_29_1/poppyn-map.png"
+            with Image.open(image_path) as image:
+                self.assertEqual(image.size, (29, 19))
+
     def test_nodata_land_has_land_colour_and_never_receives_a_mark(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
