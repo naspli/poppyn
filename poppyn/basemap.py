@@ -13,14 +13,17 @@ LAND_PATH = lakes.LAKES_PATH.with_name("ne_10m_land.geojson.gz")
 
 
 class Basemap:
-    def __init__(self, bounds, projection, earth):
+    def __init__(self, bounds, projection, earth, *, azimuthal=None):
         self.bounds = bounds
         self.projection = projection
         self.earth = earth
+        self.azimuthal = azimuthal
         self.land = read_polygons(LAND_PATH)
         self.lakes = read_polygons(lakes.LAKES_PATH)
 
     def land_mask(self, width, height):
+        if self.azimuthal is not None:
+            return self.azimuthal_land_mask(width, height)
         west, south, east, north = self.bounds
         if self.earth is not None:
             left, bottom, right, top = self.earth.bounds
@@ -39,10 +42,28 @@ class Basemap:
             row_left = np.full(height, west)
             steps = np.full(height, (east - west) / width)
 
-        mask = np.zeros((height, width), dtype=bool)
+        return self.draw_land(width, latitudes, row_left, steps, west, east)
+
+    def draw_land(self, width, latitudes, row_left, steps, west, east):
+        mask = np.zeros((latitudes.size, width), dtype=bool)
         paint_polygons(mask, self.land, latitudes, row_left, steps, west, east, True)
         paint_polygons(mask, self.lakes, latitudes, row_left, steps, west, east, False)
         return mask
+
+    def azimuthal_land_mask(self, width, height):
+        # Draw the local outlines at a finer geographic resolution, then sample at output pixel centres.
+        west, south, east, north = self.azimuthal.geographic_bounds
+        columns, rows = 4 * width, 4 * height
+        dx, dy = (east - west) / columns, (north - south) / rows
+        geographic = self.draw_land(columns, row_centres(north, south, rows),
+                                    np.full(rows, west), np.full(rows, dx), west, east)
+        left, bottom, right, top = self.azimuthal.bounds
+        x = row_centres(left, right, width)
+        y = row_centres(top, bottom, height)
+        longitude, latitude = self.azimuthal.inverse(x[None, :], y[:, None])
+        column = np.clip(((longitude - west) / dx).astype(np.intp), 0, columns - 1)
+        row = np.clip(((north - latitude) / dy).astype(np.intp), 0, rows - 1)
+        return geographic[row, column]
 
 
 def row_centres(top, bottom, height):
