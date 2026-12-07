@@ -41,13 +41,17 @@ pixi run --locked generate --width 7680 --pop-target 62500 --annotated
 
 By default, this reads the global 1 km GeoTIFF from `data/raw/` and runs `.pixi/poppyn-redistribute`. If the data file is missing, Poppyn prints the download command and exits. Run `pixi run --locked build-gpu` if the executable is missing. Supply an explicit GeoTIFF as the first positional argument or use `--gpu PATH` to override these paths.
 
-`--width` sets the map width in pixels. The height follows the source window's aspect ratio. `--pop-target` sets how many people a bright pixel represents. The example writes `data/output/v4/world_7680_62500_annotated/poppyn-map.png`. The `--annotated` option adds `_annotated` to the default directory name and draws a translucent title, population scale, image dimensions, pixel area and credits directly on the PNG. Published maps from older versions keep their original paths under `data/output/`.
+`--width` sets the map width in pixels. The height follows the source window's aspect ratio. `--pop-target` sets how many people a bright pixel represents. The example writes `data/output/v4/world_7680_62500_annotated/poppyn-map.png`. Published maps from older versions keep their original paths under `data/output/`.
+
+`--annotated` adds `_annotated` to the default directory name and draws a translucent title, population scale, image dimensions, pixel area and credits directly on the PNG. Font sizing starts from at least a 1,920-pixel reference width, then scales down if the text needs more room. This keeps captions legible on 1,000 × 1,000 city maps.
 
 Before projection and downsampling, Poppyn masks open lakes using the bundled Natural Earth 1:10 million lake outlines. It keeps the original WorldPop estimates within two source cells of a mapped shoreline, including around islands. A cell is masked when its centre and all the centres in its surrounding 5 × 5 neighbourhood are in mapped water. The population estimates in those cells are removed from the total, and `--report` records the reduction as `lakePopulationRemovedPeople`. This applies to binary maps and raw heatmaps. [Natural Earth v5.1.2 source](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_lakes.geojson) · [Public domain terms](https://www.naturalearthdata.com/about/terms-of-use/)
 
 Downsampling shares each remaining WorldPop cell's population among the output cells it overlaps, in proportion to the overlap in the raster grid. This assumes an even spread within each source cell and preserves the corrected total. An output cell can receive population during redistribution if it overlaps a valid, unmasked source cell, including one with zero estimated population.
 
 Inland pixels with no valid WorldPop coverage use the empty-land colour by default. Add `--colour-nodata` to shade those pixels in a colour between land and sea on binary maps and heatmaps. Natural Earth land and lake outlines identify the water background. A pixel with a valid zero population is eligible and uses the empty-land colour when unlit. Valid WorldPop coverage after water masking determines population eligibility in both colour schemes. [Natural Earth land outlines](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_land.geojson)
+
+If a required bundled Natural Earth file is missing, Poppyn prints a `git restore` command that restores it from the local checkout.
 
 ### Optional projection
 
@@ -75,7 +79,7 @@ Use `--projection lambert-azimuthal` with a city slice for a square Lambert Azim
 
 Add `--tile-width 675` to write `tiles_675/` beside the full map. Split `0` starts at a map width of 675 pixels or the requested width if smaller. Each subsequent split doubles that width, with the last split using the exact requested width. Coarser maps represent proportionally more people per bright pixel based on the number of grid cells. Each split contains only image tiles, at `{split}/{column}/{row}.png`, and edge tiles can be smaller than 675 pixels. The manifest in `tiles_675/` records the geographic bounds, map sizes and population scale for each split. The caption is drawn on the full image.
 
-Pass an output directory after the GeoTIFF argument to choose another destination, and use `--report PATH` to save the audit and source filename separately. For a quick CPU run, use `--cpu --width 480 --pop-target 16000000`.
+Pass an output directory after an explicit GeoTIFF to choose another destination, and use `--report PATH` to save a population audit with the source filenames. For a quick CPU run, use `--cpu --width 480 --pop-target 16000000`.
 
 ### Redistribution and rounding
 
@@ -103,24 +107,33 @@ City lookup works offline and tolerates missing accents and minor spelling error
 
 Place names and coordinates © GeoNames, licensed under CC BY 4.0. The bundled catalogue comes from the 23 November 2026 GeoNames `cities5000` snapshot used by The Shape of Daylight. It retains names, regions, countries and coordinates in population order and omits the time zone column. [Source snapshot](https://github.com/naspli/nasplitech/blob/103d51fd3c5cab5df38e827693128b0b571f5a8e/projects/daylight/data/cities.json) · [GeoNames data](https://download.geonames.org/export/dump/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
-Add `--resolution 100m` to select the 2025 WorldPop file for the matched city's country. For London, this expects `data/raw/gbr_pop_2025_CN_100m_R2025A_v1.tif`. Poppyn checks locally and prints a `curl` command if you need to download it. Output directories for this option end in `_100m`, so the 1 km and 100 m maps can sit alongside each other. Annotated 100 m maps cite DOI `10.5258/SOTON/WP00839`. [WorldPop 100 m dataset](https://hub.worldpop.org/doi/10.5258/SOTON/WP00839) · [WorldPop file catalogue](https://api.worldpop.org/v3/documentation)
+### 100 m WorldPop coverage
+
+Use `--resolution 100m` for a city, named region or custom source window. Poppyn finds the 2025 WorldPop country files needed for the crop and prints a `curl` command for each missing file. Run those commands manually and rerun the same Poppyn command with the cached files. `--slice world` requires all country files in the catalogue. An existing GeoTIFF can also be passed as the first positional argument. [WorldPop 100 m dataset](https://hub.worldpop.org/doi/10.5258/SOTON/WP00839) · [2025 WorldPop file directory](https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/2025/)
+
+For example, the Buenos Aires crop uses `data/raw/arg_pop_2025_CN_100m_R2025A_v1.tif` and `data/raw/ury_pop_2025_CN_100m_R2025A_v1.tif` because it reaches Colonia del Sacramento across the Río de la Plata.
 
 ```sh
-pixi run --locked generate --slice London --resolution 100m --projection lambert-azimuthal \
-  --width 1000 --pop-target 500
+pixi run --locked generate --slice 'Buenos Aires' --resolution 100m --projection lambert-azimuthal \
+  --width 1000 --pop-target 500 --annotated
 ```
 
-The country lookup pairs GeoNames country names with the three-letter codes published in the 2025 WorldPop directory. For a crop spanning countries, pass a locally mosaicked GeoTIFF as the first positional argument. [GeoNames country codes](https://download.geonames.org/export/dump/countryInfo.txt) · [2025 WorldPop directory](https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/2025/)
+The example writes `data/output/v4/buenos-aires_1000_500_lambert-azimuthal_100m_annotated/poppyn-map.png`. Reports list the country inputs under `sourceFiles`. Annotated 100 m maps cite DOI `10.5258/SOTON/WP00839`.
+
+Poppyn uses the Natural Earth v5.1.2 1:10 million map units to select WorldPop files for a crop. If `data/raw/ne_10m_admin_0_map_units.geojson` is missing, Poppyn prints its download command first. Run it once, then rerun Poppyn to identify any missing WorldPop files. Both inputs are read locally during generation. For regional Equal Earth maps, the geographic envelope covers the full projected frame and can also include neighbouring land outside it. [Natural Earth v5.1.2 map units](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_admin_0_map_units.geojson)
+
+Poppyn streams overlapping tiles from each country onto a common 3-arc-second grid before masking and projection. Where country files supply valid counts for the same grid cell, their estimates are added. NoData contributes nothing and leaves any estimate from another file available.
 
 ### Optional river mask for 100 m sources
 
-Pass `--rivers PATH` with a local WGS 84 GeoJSON or compressed GeoJSON (`.geojson.gz`) containing OpenStreetMap river polygons. Include the mapped water between the banks as Polygon or MultiPolygon features, with holes for islands. The option works with `--resolution 100m` and explicit WorldPop GeoTIFFs on the same three-arc-second grid. It adds `_rivers` to the default output directory name. Generation reads the local file and works offline.
+Pass `--rivers PATH` with a local WGS 84 GeoJSON or compressed GeoJSON (`.geojson.gz`) containing OpenStreetMap river polygons. Include the mapped water between the banks as Polygon or MultiPolygon features, with holes for islands. The option works with `--resolution 100m` and explicit WorldPop GeoTIFFs on the same three-arc-second grid. It adds `_rivers` to the default output directory name. If the requested file is missing, Poppyn prints a `curl` command for the map area and destination. Run it yourself to download the file. Generation reads the local file and works offline.
 
 For example, this command exports the river polygons around the 100 km London crop from Geofabrik's Postpass service. The four numbers are the west, south, east and north bounds in degrees. Keep the returned file, which includes the OSM snapshot timestamp, to reproduce the run. `--report` records its filename and SHA-256 checksum. A river-only GeoJSON exported from a dated Geofabrik download also works. [Geofabrik Postpass](https://postpass.geofabrik.de/) · [Geofabrik regional extracts](https://download.geofabrik.de/)
 
 ```sh
 mkdir -p data/raw
 curl -fSsG 'https://postpass.geofabrik.de/api/interpreter' \
+  --user-agent 'curl (city river polygon download)' \
   --data-urlencode "q=SELECT osm_type, osm_id, geom FROM postpass_polygon
     WHERE geom && ST_MakeEnvelope(-0.88, 51.04, 0.62, 51.98, 4326)
     AND ((tags->>'natural' = 'water' AND tags->>'water' = 'river') OR tags->>'waterway' = 'riverbank')" \
@@ -136,7 +149,7 @@ River outlines © OpenStreetMap contributors, available under the ODbL. Poppyn a
 
 ### Custom source windows
 
-For a custom slice, provide both a distinct `--slice` name and `--slice-idx TOP BOTTOM LEFT RIGHT`. The indices are zero-based in the source TIFF. The bottom and right limits are exclusive. Names are lowercased and spaces become hyphens in the run directory.
+For a custom slice, provide both a distinct `--slice` name and `--slice-idx TOP BOTTOM LEFT RIGHT`. The indices are zero-based and the bottom and right limits are exclusive. With `--resolution 100m`, indices use the global 3-arc-second grid of 216,000 rows and 432,000 columns, starting at 180° W and 90° N. With a single GeoTIFF, indices refer to that file. Names are lowercased and spaces become hyphens in the run directory.
 
 ```sh
 pixi run --locked generate --slice "Tokyo Region" --slice-idx 4500 6500 37100 39100 \

@@ -6,6 +6,8 @@ import gzip
 import json
 import math
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,11 +21,12 @@ from tifffile import imwrite
 
 from poppyn.cities import find_city
 from poppyn.output import catalogue_stage
-from poppyn.population import Bins, Level, levels_for_source, read_population
+from poppyn.population import Bins, Level, WorldPopMosaic, levels_for_source, read_population
 from poppyn.prepare import generate
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
 from poppyn.redistribution import _hilbert_tiles, gather, round_marks, settle
 from poppyn.render import LAND, MARK, NO_COVERAGE, OUTSIDE, WATER, annotate, binary_image, write_tiles
+from poppyn.sources import COUNTRY_BOUNDARIES
 
 
 def write_population_tiff(path, counts, nodata="-9999", *, step=0.25, west=12, north=33):
@@ -36,6 +39,28 @@ def write_population_tiff(path, counts, nodata="-9999", *, step=0.25, west=12, n
 
 
 class PopulationTests(TestCase):
+    def test_country_mosaic_preserves_populations_and_valid_zero_at_shared_cells(self):
+        with TemporaryDirectory() as directory:
+            first, second = (Path(directory) / name for name in ("first.tif", "second.tif"))
+            step = 1 / 1200
+            a = np.full((16, 32), -9999, dtype=np.float32)
+            b = np.full((16, 32), -9999, dtype=np.float32)
+            a[7, 17] = 11.5
+            b[7, 9] = 8.25  # The same grid cell as a[7, 17].
+            b[8, 10] = 30
+            b[9, 11] = 0
+            b[7, 20] = 50  # Outside the requested window.
+            write_population_tiff(first, a, step=step, west=0, north=0)
+            write_population_tiff(second, b, step=step, west=8 * step, north=0)
+            population = read_population(WorldPopMosaic((first, second)), [Level(24, 16, 1)],
+                                         slice_name="fixture", slice_window=(108000, 108016, 216000, 216024))
+        counts, land = population.grids[0]
+        np.testing.assert_allclose(counts[7:10, 17:20].diagonal(), (19.75, 30, 0))
+        self.assertEqual(population.population, 49.75)
+        self.assertAlmostEqual(counts.sum(), population.population)
+        self.assertTrue(land[9, 19])
+        self.assertFalse(land[9, 18])
+
     def test_lambert_azimuthal_matches_epsg_reference(self):
         projection = LambertAzimuthal(10, 52, 50_000)
         # EPSG:9820 ETRS-LAEA worked example. GRS 80 and WGS 84 agree to a centimetre here.
@@ -241,11 +266,29 @@ class PopulationTests(TestCase):
                 self.assertEqual(image.getpixel((0, 2)), 2)
 
 
+def write_country_bounds(root, regions):
+    """Write simple boxes for the countries that intersect the test crops."""
+    features = []
+    for code, (west, south, east, north) in regions.items():
+        ring = [[west, south], [east, south], [east, north], [west, north], [west, south]]
+        features.append({
+            "type": "Feature",
+            "properties": {"ISO_A3": code},
+            "geometry": {"type": "Polygon", "coordinates": [ring]},
+        })
+    path = root / COUNTRY_BOUNDARIES
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": features}), encoding="utf-8")
+    return path
+
+
 class OutputTests(TestCase):
     def test_cli_prints_download_instructions_for_missing_worldpop_sources(self):
         script = Path(__file__).resolve().parents[1] / "run_all.py"
         command = [sys.executable, "-B", str(script), "--width", "29", "--pop-target", "1"]
         with TemporaryDirectory() as directory:
+            root = Path(directory)
+            boundaries = write_country_bounds(root, {"GBR": (-3, 50, 2, 53), "CAN": (-83, 42, -79, 45)})
             for options, folder, filename in (
                 (["--slice", "Londn", "--resolution", "100m"], "GBR/v1/100m",
                  "gbr_pop_2025_CN_100m_R2025A_v1.tif"),
@@ -260,16 +303,95 @@ class OutputTests(TestCase):
                     self.assertIn(f"--output data/raw/{filename}.part", result.stderr)
                     self.assertIn(f"/2025/{folder}/constrained/{filename}", result.stderr)
                     self.assertIn(f"mv data/raw/{filename}.part data/raw/{filename}", result.stderr)
-                    self.assertEqual(list(Path(directory).iterdir()), [])
+                    self.assertEqual(list(boundaries.parent.iterdir()), [boundaries])
 
-    def test_cli_lambert_azimuthal_exports_same_square_crop_at_each_resolution(self):
+    def test_cli_requires_and_reads_both_countries_for_buenos_aires(self):
+        script = Path(__file__).resolve().parents[1] / "run_all.py"
+        command = [sys.executable, "-B", str(script), "--slice", "Buenos Aires", "--resolution", "100m",
+                   "--projection", "lambert-azimuthal", "--raw", "--width", "32", "--pop-target", "1",
+                   "--report", "report.json"]
         with TemporaryDirectory() as directory:
             root = Path(directory)
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("natural-earth-vector/v5.1.2/geojson/ne_10m_admin_0_map_units.geojson", result.stderr)
+            self.assertIn(f"mv {COUNTRY_BOUNDARIES}.part {COUNTRY_BOUNDARIES}", result.stderr)
+            self.assertEqual(list(root.iterdir()), [])
+
+            boundaries = write_country_bounds(root, {"ARG": (-59, -35, -58.1, -34),
+                                                     "URY": (-58, -34.5, -57, -33)})
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            for code in ("ARG", "URY"):
+                self.assertIn(f"/{code}/v1/100m/constrained/", result.stderr)
+
+            raw = boundaries.parent
+            paths = [raw / f"{code}_pop_2025_CN_100m_R2025A_v1.tif" for code in ("arg", "ury")]
+            for path, west, north, count in zip(paths, (-58.38, -57.88), (-34.61, -34.46), (2, 3)):
+                write_population_tiff(path, np.full((16, 16), count, dtype=np.float32),
+                                      step=1 / 1200, west=west, north=north)
+                if path == paths[0]:
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("/URY/v1/100m/constrained/", result.stderr)
+                    self.assertNotIn("/ARG/v1/100m/constrained/", result.stderr)
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((root / "report.json").read_text())
+            self.assertEqual(report["sourceFiles"], [path.name for path in paths])
+            self.assertAlmostEqual(report["levels"][0]["aggregatedPopulation"], 1280)
+
+    def test_cli_suggests_a_localised_download_for_missing_river_data(self):
+        script = Path(__file__).resolve().parents[1] / "run_all.py"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "population.tif"
+            write_population_tiff(source, np.ones((16, 16), dtype=np.float32),
+                                  step=1 / 1200, west=-0.13, north=51.52)
+            rivers = Path("river masks/River's banks.geojson.gz")
+            result = subprocess.run([sys.executable, "-B", str(script), str(source),
+                                     "--slice", "London", "--projection", "lambert-azimuthal",
+                                     "--rivers", str(rivers), "--raw", "--width", "8", "--pop-target", "1"],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(str(rivers), result.stderr)
+            command = result.stderr.split("\n  mkdir", 1)[1].replace("\\\n", " ")
+            words = shlex.split("mkdir" + command)
+            self.assertEqual(words[words.index("--user-agent") + 1], "curl (city river polygon download)")
+            query = words[words.index("--data-urlencode") + 1]
+            west, south, east, north = map(float, re.search(r"ST_MakeEnvelope\(([^)]*), 4326\)", query)[1].split(", "))
+            self.assertLess(west, -0.8)
+            self.assertGreater(east, 0.5)
+            self.assertLess(south, 51.06)
+            self.assertGreater(north, 51.96)
+            self.assertLess(east - west, 3)
+            self.assertEqual(words[words.index("--output") + 1], f"{rivers}.part")
+            self.assertEqual(words[words.index("gzip"):words.index("gzip") + 4], ["gzip", "-f", "--", f"{rivers}.part"])
+            self.assertEqual(words[-2:], [f"{rivers}.part.gz", str(rivers)])
+            self.assertEqual(list(root.iterdir()), [source])
+
+    def test_missing_natural_earth_files_can_be_restored_together(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            land_path = root / "ne_10m_land.geojson.gz"
+            lake_path = root / "ne_10m_lakes.geojson.gz"
+            with patch("poppyn.basemap.LAND_PATH", land_path), patch("poppyn.lakes.LAKES_PATH", lake_path):
+                with self.assertRaises(FileNotFoundError) as error:
+                    generate(root / "population.tif", root / "output", [Level(8, 8, 1)], raw=True)
+            command = shlex.split(str(error.exception).splitlines()[-1])
+            self.assertEqual(command[0], "git")
+            self.assertIn("restore", command)
+            self.assertEqual(command[-2:], [str(land_path), str(lake_path)])
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_cli_100m_lambert_azimuthal_exports_the_square_city_crop(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_country_bounds(root, {"GBR": (-3, 50, 2, 53)})
             source = root / "data/raw/gbr_pop_2025_CN_100m_R2025A_v1.tif"
-            source.parent.mkdir(parents=True)
             report_path = root / "report.json"
             write_population_tiff(source, np.ones((60, 60), dtype=np.float32),
-                                  step=0.05, west=-1.5, north=53)
+                                  step=1 / 1200, west=-0.15, north=51.54)
             script = Path(__file__).resolve().parents[1] / "run_all.py"
             result = subprocess.run([sys.executable, "-B", str(script), "--slice", "London", "--resolution", "100m",
                                      "--projection", "lambert-azimuthal", "--raw", "--width", "29",
@@ -281,8 +403,8 @@ class OutputTests(TestCase):
             self.assertEqual(report["projectedBounds"], [-50_000, -50_000, 50_000, 50_000])
             self.assertAlmostEqual(report["centreLatitude"], 51.51, places=2)
             self.assertAlmostEqual(report["centralMeridian"], -0.126, places=3)
-            # Near London a 0.05° cell is about 19.3 km², so a 10,000 km² crop holds about 518 people.
-            self.assertAlmostEqual(report["sourcePopulation"], 518, delta=2)
+            # Every cell in this small fixture near the crop's centre contributes one person.
+            self.assertAlmostEqual(report["sourcePopulation"], 3600)
             for level in report["levels"]:
                 self.assertEqual(level["width"], level["height"])
                 self.assertAlmostEqual(level["aggregatedPopulation"], report["sourcePopulation"])
@@ -579,6 +701,16 @@ class OutputTests(TestCase):
         self.assertTrue((light_red[:50][strongest_ink] > title[strongest_ink]).all())
         self.assertTrue((light_red[:50][strongest_ink] - title[strongest_ink] < 80).all())
         self.assertEqual(lighter.getpixel((240, 104)), (80, 80, 80))
+
+    def test_city_map_title_is_as_legible_as_on_a_1920_pixel_map(self):
+        def title_ink_size(width):
+            image = annotate(Image.new("RGB", (width, 1000)), "People As Pixels: Delhi",
+                             "One pixel for every 500 people", [], (76, 28, 78, 30))
+            top = np.asarray(image)[:100, :, 0]
+            rows, columns = np.nonzero(top == top.max())
+            return int(np.ptp(rows)), int(np.ptp(columns))
+
+        self.assertEqual(title_ink_size(1000), title_ink_size(1920))
 
     def test_rerun_accepts_an_export_above_pillows_pixel_limit(self):
         with TemporaryDirectory() as directory:

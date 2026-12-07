@@ -15,6 +15,7 @@ OUTSIDE = (33, 33, 39)
 MAP_FILENAME = "poppyn-map.png"
 OSM_RIVER_CREDIT = "River outlines © OpenStreetMap contributors · https://www.openstreetmap.org/copyright"
 HEAT_COLOURS = np.array([LAND, (23, 101, 103), (69, 169, 143), (225, 155, 83), MARK])
+MIN_ANNOTATION_WIDTH = 1920
 
 
 def _map_image(pixels, palette, *, outside, no_coverage):
@@ -117,7 +118,8 @@ def annotate(image, title, subtitle, details, bounds, *, projected_bounds=None,
     )
     footer = [(line, 0.34, False, 115) for line in credits if line]
     padding = max(2, round(min(image.width / 60, image.height / 22)))
-    size = max(1, round(min(image.width / 72, image.height / 12)))
+    reference_width = max(image.width, MIN_ANNOTATION_WIDTH)
+    size = max(1, round(min(reference_width / 72, image.height / 12)))
     overlay = Image.new("RGBA", image.size)
     draw = ImageDraw.Draw(overlay)
     while size >= 1:

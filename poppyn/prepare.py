@@ -12,19 +12,21 @@ from time import monotonic
 
 import numpy as np
 
-from . import lakes
-from .basemap import Basemap
+from . import basemap, lakes
 from .cache import ArrayCache, cache_key, file_digest
 from .cities import CITY_HALF_SIZE_KM, find_city, normalise
 from .output import catalogue_stage, publish_catalogue, write_json
-from .population import Population, levels_for_source, read_population
+from .population import Population, WorldPopMosaic, levels_for_source, read_population
 from .projection import (
     EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
     EqualEarth, LambertAzimuthal, equal_area_bounds,
 )
 from .redistribution import round_marks, settle
 from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map, write_tiles
-from .sources import DEFAULT_SOURCE, require_worldpop_source, source_credit
+from .sources import (
+    DEFAULT_SOURCE, require_natural_earth, require_river_source, require_worldpop_mosaic,
+    require_worldpop_source, source_credit,
+)
 from .statics import WORLD_SLICES
 
 
@@ -143,6 +145,10 @@ def generate(source, output, levels, *, tile_width=None, slice_name="world", sli
              colour_nodata=False, rivers=None, cache_dir=None, force_rerun=False, report_path=None, **solver_options):
     if (slice_window is not None or slice_bounds is not None) and (not slice_name or slice_name == "world"):
         raise ValueError("custom slices require a name")
+    require_natural_earth(basemap.LAND_PATH, lakes.LAKES_PATH)
+    if rivers is not None:
+        require_river_source(rivers, source, slice_name, slice_window, slice_bounds=slice_bounds,
+                             projection=projection, azimuthal=azimuthal)
     output = output.parent.resolve() / output.name
     if report_path is not None:
         report_path = report_path.parent.resolve() / report_path.name
@@ -169,10 +175,13 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
         river_polygons = lakes.read_polygons(rivers)
         river_file = {"sourceFile": rivers.name, "sha256": file_digest(rivers)}
     river_credit = OSM_RIVER_CREDIT if river_file else None
+    source_files = source.paths if isinstance(source, WorldPopMosaic) else (source,)
     if cache.directory is not None:
         code = Path(__file__).parent
+        source_key = ([(path.name, file_digest(path)) for path in source_files] if isinstance(source, WorldPopMosaic)
+                      else file_digest(source))
         population_key = cache_key(
-            file_digest(source), slice_window, region_bounds, projection,
+            source_key, slice_window, region_bounds, projection,
             None if azimuthal is None else azimuthal.metadata(),
             [level.metadata() for level in levels], np.__version__, version("tifffile"), version("imagecodecs"),
             file_digest(code / "population.py"), file_digest(code / "projection.py"),
@@ -193,13 +202,16 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
     wrap_x = earth is None and azimuthal is None and math.isclose(east - west, 360, abs_tol=0.0001)
     report = {
         "slice": slice_name,
-        "sourceFile": source.name,
         "sourceWindow": None if slice_window is None and slice_name == "world" else population.window,
         "sourcePopulation": population.population,
         "lakePopulationRemovedPeople": population.lake_removed,
         "aggregationSeconds": monotonic() - start,
         "levels": [],
     }
+    if len(source_files) == 1:
+        report["sourceFile"] = source_files[0].name
+    if isinstance(source, WorldPopMosaic):
+        report["sourceFiles"] = [path.name for path in source_files]
     prepared_population = population.population - population.lake_removed - population.river_removed
     print(f"Prepared estimates for about {prepared_population:,.0f} people "
           f"in {report['aggregationSeconds']:.1f} seconds.", flush=True)
@@ -230,11 +242,11 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
     if raw:
         manifest.update(kind="raw", colourScale="log1p")
     name = slice_title or (area_title(slice_name) if slice_name != "world" else "the World")
-    basemap = Basemap(population.bounds, projection, earth, azimuthal=azimuthal, river_polygons=river_polygons)
+    background = basemap.Basemap(population.bounds, projection, earth, azimuthal=azimuthal, river_polygons=river_polygons)
     for split, (level, (counts, land)) in enumerate(zip(levels, population.grids)):
         metadata = level.metadata()
         outside = None if earth is None else earth.outside(level.width, level.height) & ~land
-        display_land, river_pixels = basemap.masks(level.width, level.height)
+        display_land, river_pixels = background.masks(level.width, level.height)
         display_land |= land
         if river_pixels is not None:
             if raw:
@@ -303,7 +315,7 @@ def main():
     parser.add_argument("--slice-idx", dest="slice_window", type=int, nargs=4,
                         metavar=("TOP", "BOTTOM", "LEFT", "RIGHT"), help="custom half-open source window")
     parser.add_argument("--resolution", choices=("1km", "100m"),
-                        help="WorldPop source resolution (default: 1km; 100m requires a city)")
+                        help="WorldPop source resolution (default: 1km; 100m combines country files as needed)")
     parser.add_argument("--width", "--max-width", type=int, required=True, help="width of the map in pixels")
     parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH, LAMBERT_AZIMUTHAL),
                         default=GEOGRAPHIC, help="map grid (lambert-azimuthal is for cities; default: %(default)s)")
@@ -361,14 +373,18 @@ def main():
                   f"Selecting about {CITY_HALF_SIZE_KM} km in each direction.", flush=True)
     if args["projection"] == LAMBERT_AZIMUTHAL and "azimuthal" not in args:
         parser.error("--projection lambert-azimuthal requires a city name in --slice")
+    args["slice_name"] = name or "world"
     if args["source"] is None:
         try:
-            args["source"] = require_worldpop_source(resolution or "1km", city)
+            if resolution == "100m":
+                args["source"] = require_worldpop_mosaic(args["slice_name"], window, slice_bounds=args.get("slice_bounds"),
+                                                         projection=args["projection"], azimuthal=args.get("azimuthal"))
+            else:
+                args["source"] = require_worldpop_source("1km", city)
         except ValueError as error:
             parser.error(str(error))
         except OSError as error:
             parser.exit(1, f"{error}\n")
-    args["slice_name"] = name or "world"
     tile_width = args["tile_width"]
     width = args.pop("width")
     pop_target = args.pop("pop_target")
