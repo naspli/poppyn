@@ -128,38 +128,72 @@ def settle(counts, land, people_per_mark, *, gpu=None, wrap_x=False,
                       initial_mass - target_mass)
 
 
-def child_blocks(grid):
-    """Group child cells in 2 × 2 blocks, with zero padding along odd edges."""
-    height, width = grid.shape
-    if height % 2 or width % 2:
-        grid = np.pad(grid, ((0, height % 2), (0, width % 2)))
-    return grid.reshape((height + 1) // 2, 2, (width + 1) // 2, 2).transpose(0, 2, 1, 3)
+def _hilbert_tiles(height, width, tile_size):
+    """Yield the origin and two oriented axes of each Hilbert tile in order."""
+    def visit(y, x, row_dy, row_dx, col_dy, col_dx, size):
+        top = y + min(0, row_dy + col_dy) * (size - 1)
+        left = x + min(0, row_dx + col_dx) * (size - 1)
+        if top >= height or left >= width:
+            return
+        if size == tile_size:
+            yield y, x, row_dy, row_dx, col_dy, col_dx
+            return
+
+        # The first and last quadrants turn to meet their neighbours.
+        half = size // 2
+        yield from visit(y, x, col_dy, col_dx, row_dy, row_dx, half)
+        yield from visit(y + half * row_dy, x + half * row_dx,
+                         row_dy, row_dx, col_dy, col_dx, half)
+        yield from visit(y + half * (row_dy + col_dy), x + half * (row_dx + col_dx),
+                         row_dy, row_dx, col_dy, col_dx, half)
+        yield from visit(y + (half - 1) * row_dy + (size - 1) * col_dy,
+                         x + (half - 1) * row_dx + (size - 1) * col_dx,
+                         -col_dy, -col_dx, -row_dy, -row_dx, half)
+
+    side = 1 << (max(height, width) - 1).bit_length()
+    yield from visit(0, 0, 1, 0, 0, 1, side)
 
 
 def round_marks(settled, land, budget):
-    """Allocate an exact budget while rounding every 2 × 2 subtree locally."""
-    totals = [np.where(land, np.minimum(settled, 1), 0).astype(np.float64)]
-    while totals[-1].shape != (1, 1):
-        totals.append(child_blocks(totals[-1]).sum(axis=(2, 3)))
-    total = totals[-1].item()
-    if budget not in (math.floor(total), math.ceil(total)):
-        raise ValueError(f"mark budget {budget:,} cannot represent {total:,.6f} settled marks")
-    quotas = np.array([[budget]], dtype=np.int32)
-    # Deterministic ties avoid consistently favouring one corner of each block.
-    rng = np.random.default_rng(0)
-    for counts in reversed(totals[:-1]):
-        height, width = counts.shape
-        rows, columns = quotas.shape
-        children = child_blocks(counts).reshape(rows, columns, 4)
-        floors = np.floor(children).astype(np.int32)
-        fractions = children - floors
-        extras = quotas - floors.sum(axis=-1)
-        if np.any(extras < 0) or np.any(extras > (fractions > 0).sum(axis=-1)):
-            raise ValueError("a block's mark quota exceeds the available fractional cells")
-        order = np.lexsort((rng.random(fractions.shape, dtype=np.float32), -fractions), axis=-1)
-        extras_in_order = np.arange(4) < extras[..., None]
-        add = np.empty(children.shape, dtype=bool)
-        np.put_along_axis(add, order, extras_in_order, axis=-1)
-        quotas = (floors + add).reshape(rows, columns, 2, 2).transpose(0, 2, 1, 3)
-        quotas = quotas.reshape(rows * 2, columns * 2)[:height, :width]
-    return quotas.astype(bool)
+    """Place a mark whenever the rounded cumulative Hilbert total increases."""
+    height, width = settled.shape
+    # Fixed-point accumulation keeps additions exact, including across tiles.
+    # A 128 × 128 tile fits in int64 even when every cell holds a full mark.
+    units = 1 << 48
+    tile_size = min(128, 1 << (max(height, width) - 1).bit_length())
+
+    def mass_units(values, eligible):
+        return np.rint(np.where(eligible, np.minimum(values, 1), 0) * units).astype(np.int64)
+
+    # Choose one phase that gives the requested budget from the clipped mass.
+    with np.nditer([settled, land], flags=["external_loop", "buffered"],
+                   op_dtypes=[np.float64, np.bool_], buffersize=128**2) as chunks:
+        total = sum(int(mass_units(values, eligible).sum()) for values, eligible in chunks)
+    lower = max(0, budget * units - total)
+    upper = min(units - 1, (budget + 1) * units - total - 1)
+    if lower > upper:
+        raise ValueError(f"mark budget {budget:,} cannot represent {total / units:,.6f} settled marks")
+    phase = units // 2
+    if not lower <= phase <= upper:
+        phase = (lower + upper) // 2
+
+    local_rows, local_cols = np.array([
+        (row, col) for row, col, *_ in _hilbert_tiles(tile_size, tile_size, 1)
+    ]).T
+    marks = np.zeros_like(land)
+    carry = phase
+    placed = 0
+    for y, x, row_dy, row_dx, col_dy, col_dx in _hilbert_tiles(height, width, tile_size):
+        rows = y + row_dy * local_rows + col_dy * local_cols
+        cols = x + row_dx * local_rows + col_dx * local_cols
+        inside = (rows < height) & (cols < width)
+        cells = rows[inside], cols[inside]
+        prefix = mass_units(settled[cells].astype(np.float64), land[cells]).cumsum()
+        prefix += carry
+        carry = int(prefix[-1] % units)
+        rounded = prefix // units
+        marks[cells] = np.diff(rounded, prepend=0) == 1
+        placed += int(rounded[-1])
+    if placed != budget:
+        raise ValueError(f"Hilbert rounding placed {placed:,} marks against a budget of {budget:,}")
+    return marks
