@@ -6,15 +6,7 @@ But they are hard to parse.
 For example, no matter how good your eye is, and how good the legend in the heatmap is,
 you can't intuitively tell that two orange pixels are equal to one red pixel.
 
-Poppyn processes population data into a binary form.
-Either the area has population >N, or it doesn't.
-
-But it isn't quite that simple. 
-This would only show what areas of the world are densely populated.
-Poppyn 'flattens' the data, so densely populated areas will spill over,
-and sparsely populated areas will group together.
-This loses some local geographical accuracy,
-but helps massively for simple visual comparison of population.
+Poppyn turns a population raster into a binary map. Each bright pixel represents the same number of people. Excess population spreads into neighbouring cells and fractional populations add up to whole dots. This trades some local geographical accuracy for a more direct visual comparison of population.
 
 See full justification on [this blog-post](https://medium.com/@naspli/making-spatial-population-data-easier-to-comprehend-053e6035c000)
 
@@ -49,7 +41,7 @@ pixi run --locked generate --width 7680 --pop-target 62500 --annotated
 
 By default, this reads the global 1 km GeoTIFF from `data/raw/` and runs `.pixi/poppyn-redistribute`. If the data file is missing, Poppyn prints the download command and exits. Run `pixi run --locked build-gpu` if the executable is missing. Supply an explicit GeoTIFF as the first positional argument or use `--gpu PATH` to override these paths.
 
-`--width` sets the map width in pixels. The height follows the source window's aspect ratio. `--pop-target` sets how many people a bright pixel represents. The example writes `data/output/v3/world_7680_62500/poppyn-map.png`. Add `--annotated` to draw a translucent title, population scale, image dimensions, pixel area and credits directly on that PNG.
+`--width` sets the map width in pixels. The height follows the source window's aspect ratio. `--pop-target` sets how many people a bright pixel represents. The example writes `data/output/v4/world_7680_62500/poppyn-map.png`. Add `--annotated` to draw a translucent title, population scale, image dimensions, pixel area and credits directly on that PNG. Published maps from older versions keep their original paths under `data/output/`.
 
 Before projection and downsampling, Poppyn masks open lakes using the bundled Natural Earth 1:10 million lake outlines. It keeps the original WorldPop estimates within two source cells of a mapped shoreline, including around islands. A cell is masked when its centre and all the centres in its surrounding 5 × 5 neighbourhood are in mapped water. The population estimates in those cells are removed from the total, and `--report` records the reduction as `lakePopulationRemovedPeople`. This applies to binary maps and raw heatmaps. [Natural Earth v5.1.2 source](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_lakes.geojson) · [Public domain terms](https://www.naturalearthdata.com/about/terms-of-use/)
 
@@ -65,7 +57,7 @@ Add `--projection equal-area` to use the cylindrical equal-area projection EPSG:
 pixi run --locked generate --width 7680 --pop-target 62500 --projection equal-area --annotated
 ```
 
-This writes `data/output/v3/world_7680_62500_equal-area/poppyn-map.png`. The projection works with named and custom slices, raw heatmaps and tiles. Projected tile manifests and reports record the `crs` and `projectedBounds` in metres. The `bounds` field in tile manifests still gives the source window in longitude and latitude. `--projection geographic` is the default.
+This writes `data/output/v4/world_7680_62500_equal-area/poppyn-map.png`. The projection works with named and custom slices, raw heatmaps and tiles. Projected tile manifests and reports record the `crs` and `projectedBounds` in metres. The `bounds` field in tile manifests still gives the source window in longitude and latitude. `--projection geographic` is the default.
 
 Use `--projection equal-earth` for the curved Equal Earth outline. The world map extends to both poles, and the area beyond its outline has a separate background shade. Redistribution stops at the curved world seam. [Equal Earth reference](https://proj.org/en/stable/operations/projections/eqearth.html)
 
@@ -73,7 +65,7 @@ Use `--projection equal-earth` for the curved Equal Earth outline. The world map
 pixi run --locked generate --width 7680 --pop-target 62500 --projection equal-earth --annotated
 ```
 
-This writes `data/output/v3/world_7680_62500_equal-earth/poppyn-map.png`. For a named or custom slice, Equal Earth uses the slice’s midpoint longitude as its central meridian. The output uses the smallest projected rectangle enclosing the slice. Population in the extra area, including across the antimeridian where applicable, enters the run. The report and tile manifest record the central meridian and projected extent. The report's `sourceWindow` gives the slice's source pixel indices before projection.
+This writes `data/output/v4/world_7680_62500_equal-earth/poppyn-map.png`. For a named or custom slice, Equal Earth uses the slice’s midpoint longitude as its central meridian. The output uses the smallest projected rectangle enclosing the slice. Population in the extra area, including across the antimeridian where applicable, enters the run. The report and tile manifest record the central meridian and projected extent. The report's `sourceWindow` gives the slice's source pixel indices before projection.
 
 Equal Earth divides each source row into two latitude bands and uses their mean projected width to approximate the curved cell edges. Each band retains its ground area, and the aggregate is checked against the population included in the projected frame at every resolution.
 
@@ -85,7 +77,11 @@ Add `--tile-width 675` to write `tiles_675/` beside the full map. Split `0` star
 
 Pass an output directory after the GeoTIFF argument to choose another destination, and use `--report PATH` to save the audit and source filename separately. For a quick CPU run, use `--cpu --width 480 --pop-target 16000000`.
 
-Redistribution continues while excess population falls measurably. It stops successfully at the overflow tolerance and reports a stall if the excess falls by less than 0.0001 bright pixels' worth of population over at least 4,096 rounds. Use `--max-passes` to set a separate hard limit for a run.
+### Redistribution and rounding
+
+Redistribution sends excess population to neighbouring pixels while that excess falls measurably. It stops successfully at the overflow tolerance and reports a stall if the excess falls by less than 0.0001 bright pixels' worth of population over at least 4,096 rounds. Use `--max-passes` to set a separate hard limit for a run.
+
+The CPU then visits the settled pixels along a Hilbert curve and lights a pixel when the rounded running total increases. Both redistribution engines use this deterministic rounding step. It places exactly the number of dots obtained by rounding the map's population to the nearest whole dot. Uniform populations can produce repeating patterns, including a checkerboard at half a dot per pixel.
 
 ### Regional and city slices
 
@@ -95,7 +91,7 @@ Use `--slice` with a preset such as `europe`, `eastasia`, `south-america` or `ni
 pixi run --locked generate --slice eastasia --width 727 --pop-target 62500
 ```
 
-This produces a 727 × 406 map at `data/output/v3/eastasia_727_62500/poppyn-map.png`. Each bright pixel represents 62,500 people.
+This produces a 727 × 406 map at `data/output/v4/eastasia_727_62500/poppyn-map.png`. Each bright pixel represents 62,500 people.
 
 Use `--slice London` to look up a city and select approximately 50 km in each direction from its centre. With `lambert-azimuthal`, the crop is square in projected metres. For the other projections, the initial geographic crop adjusts the east–west extent for the city's latitude, then snaps outwards to the source raster's cell edges and clips to its coverage.
 
@@ -103,7 +99,7 @@ Use `--slice London` to look up a city and select approximately 50 km in each di
 pixi run --locked generate --slice London --width 120 --pop-target 5000 --projection lambert-azimuthal
 ```
 
-City lookup works offline and tolerates missing accents and minor spelling errors. An exact match takes priority, with the most populous city chosen when several share a name. Use a region or country to select a namesake, for example `--slice "London, Ontario"` or `--slice "London, Canada"`. Poppyn prints the chosen city's full name and coordinates. The example writes to `data/output/v3/london-england-united-kingdom_120_5000_lambert-azimuthal/poppyn-map.png`. Different spellings that match the same city use the same output directory.
+City lookup works offline and tolerates missing accents and minor spelling errors. An exact match takes priority, with the most populous city chosen when several share a name. Use a region or country to select a namesake, for example `--slice "London, Ontario"` or `--slice "London, Canada"`. Poppyn prints the chosen city's full name and coordinates. The example writes to `data/output/v4/london-england-united-kingdom_120_5000_lambert-azimuthal/poppyn-map.png`. Different spellings that match the same city use the same output directory.
 
 Place names and coordinates © GeoNames, licensed under CC BY 4.0. The bundled catalogue comes from the 23 November 2026 GeoNames `cities5000` snapshot used by The Shape of Daylight. It retains names, regions, countries and coordinates in population order and omits the time zone column. [Source snapshot](https://github.com/naspli/nasplitech/blob/103d51fd3c5cab5df38e827693128b0b571f5a8e/projects/daylight/data/cities.json) · [GeoNames data](https://download.geonames.org/export/dump/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
@@ -125,8 +121,8 @@ pixi run --locked generate --slice "Tokyo Region" --slice-idx 4500 6500 37100 39
 
 ### Raw heatmaps and reruns
 
-Run the same command with `--raw` to export a heatmap of people per pixel after applying the lake mask and before redistribution. It uses a logarithmic colour scale and runs without a GPU executable. The world command with `--raw` writes `data/output/v3/raw_world_7680_62500/poppyn-map.png`. Annotation and tiling options also work with this export.
+Run the same command with `--raw` to export a heatmap of people per pixel after applying the lake mask and before redistribution. It uses a logarithmic colour scale and runs without a GPU executable. The world command with `--raw` writes `data/output/v4/raw_world_7680_62500/poppyn-map.png`. Annotation and tiling options also work with this export.
 
-Poppyn caches aggregated grids and solved binary maps under `data/cache/v3/`. The cache checks the source contents, lake outlines, window, resolutions and solver settings. Annotation reuses the solved map, and a raw export can reuse the aggregated grids. Rerunning replaces the generated map and tile set with the files requested by the latest command. Use `--force-rerun` to recompute and refresh the cache as well.
+Poppyn stores aggregated grids and solved binary maps in the existing `data/cache/v3/` directory. Cache keys include the source contents, lake outlines, window, resolutions and the relevant code. A change to the rounding code invalidates solved maps. Annotation reuses the solved map, and a raw export can reuse the aggregated grids. Rerunning replaces the generated map and tile set with the files requested by the latest command. Use `--force-rerun` to recompute and refresh the cache as well.
 
 `pixi run --locked generate --help` lists all options for the `run_all.py` entry point.

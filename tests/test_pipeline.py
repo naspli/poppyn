@@ -22,7 +22,7 @@ from poppyn.output import catalogue_stage
 from poppyn.population import Bins, Level, levels_for_source, read_population
 from poppyn.prepare import generate
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
-from poppyn.redistribution import gather, round_marks, settle
+from poppyn.redistribution import _hilbert_tiles, gather, round_marks, settle
 from poppyn.render import LAND, MARK, OUTSIDE, WATER, annotate, binary_image, write_tiles
 
 
@@ -286,7 +286,7 @@ class OutputTests(TestCase):
             for level in report["levels"]:
                 self.assertEqual(level["width"], level["height"])
                 self.assertAlmostEqual(level["aggregatedPopulation"], report["sourcePopulation"])
-            output = root / "data/output/v3/raw_london-england-united-kingdom_29_1_lambert-azimuthal_100m"
+            output = root / "data/output/v4/raw_london-england-united-kingdom_29_1_lambert-azimuthal_100m"
             with Image.open(output / "poppyn-map.png") as image:
                 self.assertEqual(image.size, (29, 29))
             manifest = json.loads((output / "tiles_16/manifest.json").read_text())
@@ -311,7 +311,7 @@ class OutputTests(TestCase):
             # 0.72° of longitude on each side at this scale.
             self.assertEqual(report["sourceWindow"], [20, 39, 13, 42])
             self.assertAlmostEqual(report["sourcePopulation"], 551)
-            image_path = root / "data/output/v3/raw_london-england-united-kingdom_29_1/poppyn-map.png"
+            image_path = root / "data/output/v4/raw_london-england-united-kingdom_29_1/poppyn-map.png"
             with Image.open(image_path) as image:
                 self.assertEqual(image.size, (29, 19))
 
@@ -375,13 +375,18 @@ class OutputTests(TestCase):
             source = root / "data/raw/global_pop_2025_CN_1km_R2025A_v1.tif"
             source.parent.mkdir(parents=True)
             write_population_tiff(source, np.ones((8, 10), dtype=np.float32))
+            published = root / "data/output/v3/test-region_9_100/poppyn-map.png"
+            published.parent.mkdir(parents=True)
+            Image.new("P", (9, 6)).save(published)
+            original = published.read_bytes()
             script = Path(__file__).resolve().parents[1] / "run_all.py"
             command = [sys.executable, "-B", str(script),
                        "--slice", "Test Region", "--slice-idx", "1", "7", "1", "10",
                        "--tile-width", "4", "--width", "9", "--pop-target", "100"]
             result = subprocess.run([*command, "--cpu"], cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            output = root.resolve() / "data/output/v3/test-region_9_100"
+            self.assertEqual(published.read_bytes(), original)
+            output = root.resolve() / "data/output/v4/test-region_9_100"
             map_path = output / "poppyn-map.png"
             with Image.open(map_path) as image:
                 self.assertEqual(image.size, (9, 6))
@@ -642,6 +647,33 @@ class RedistributionTests(TestCase):
                     window = np.s_[y:y + size, x:x + size]
                     population = counts[window].sum()
                     self.assertIn(marks[window].sum(), (math.floor(population), math.ceil(population)))
+
+    def test_hilbert_path_covers_every_cell_and_visits_neighbours_on_a_square(self):
+        for height, width in ((32, 32), (137, 259)):
+            path = np.array([(row, col) for row, col, *_ in _hilbert_tiles(height, width, 1)])
+            indices = np.ravel_multi_index(path.T, (height, width))
+            np.testing.assert_array_equal(np.sort(indices), np.arange(height * width))
+            if height == width:
+                np.testing.assert_array_equal(np.abs(np.diff(path, axis=0)).sum(axis=1), 1)
+
+    def test_rounding_stays_within_one_dot_along_the_path_for_both_budgets(self):
+        y, x = np.ogrid[:137, :259]
+        counts = ((3 * x + 5 * y) % 17) / 16
+        land = (x + 2 * y) % 11 != 0
+        counts[~land] = 0
+        counts[0, 0] = 0.125
+        land[0, 0] = True
+        path = np.array([(row, col) for row, col, *_ in _hilbert_tiles(*counts.shape, 1)]).T
+        cells = tuple(path)
+        population = counts[cells].cumsum()
+        for budget in (math.floor(population[-1]), math.ceil(population[-1])):
+            marks = round_marks(counts.astype(np.float32), land, budget)
+            self.assertEqual(marks.sum(), budget)
+            self.assertFalse(marks[counts == 0].any())
+            self.assertTrue(marks[counts == 1].all())
+            prefix_error = np.r_[0, marks[cells].cumsum() - population]
+            # An interval's error is the difference between any two prefix errors.
+            self.assertLess(np.ptp(prefix_error), 1)
 
 
 if __name__ == "__main__":

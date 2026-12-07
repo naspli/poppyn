@@ -22,13 +22,14 @@ from .projection import (
     EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
     EqualEarth, LambertAzimuthal, equal_area_bounds,
 )
-from .redistribution import child_blocks, round_marks, settle
+from .redistribution import round_marks, settle
 from .render import MAP_FILENAME, annotate, binary_image, heatmap_image, write_map, write_tiles
 from .sources import DEFAULT_SOURCE, require_worldpop_source, source_credit
 from .statics import WORLD_SLICES
 
 
 DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
+DEFAULT_OUTPUT = Path("data/output/v4")
 SLICE_TITLES = {
     "us": "US", "useastcoast": "US East Coast", "us-west": "US West", "fareast": "Far East", "eastasia": "East Asia",
     "central-america-caribbean": "Central America and the Caribbean", "kanto": "Kantō",
@@ -47,15 +48,22 @@ def pinholes(land, marks):
     return int(interior.sum())
 
 
+def _sum_aligned_blocks(grid):
+    """Sum aligned 2 × 2 blocks for the error report, padding odd edges."""
+    height, width = grid.shape
+    if height % 2 or width % 2:
+        grid = np.pad(grid, ((0, height % 2), (0, width % 2)))
+    return grid.reshape((height + 1) // 2, 2, (width + 1) // 2, 2).sum(axis=(1, 3))
+
+
 def local_errors(initial, settled, marks):
-    """Compare count error before and after redistribution at several scales."""
+    """Report errors against the original and settled population on aligned blocks."""
     reports = []
     size = 1
     marks = marks.astype(np.int32)
     while initial.shape != (1, 1) and size < 128:
         size *= 2
-        initial, settled, marks = (child_blocks(grid).sum(axis=(2, 3))
-                                   for grid in (initial, settled, marks))
+        initial, settled, marks = map(_sum_aligned_blocks, (initial, settled, marks))
         if size in (2, 8, 32, 128):
             reports.append({
                 "blockWidth": size,
@@ -256,7 +264,7 @@ def main():
     parser.add_argument("source", nargs="?", type=Path,
                         help=f"explicit WorldPop GeoTIFF path (default: {DEFAULT_SOURCE})")
     parser.add_argument("output", nargs="?", type=Path,
-                        help="output directory override (default: a named run under data/output/v3)")
+                        help=f"output directory override (default: a named run under {DEFAULT_OUTPUT})")
     engine = parser.add_mutually_exclusive_group()
     engine.add_argument("--gpu", type=Path, default=DEFAULT_GPU,
                         help="path to the compiled Mojo executable (default: %(default)s)")
@@ -337,7 +345,7 @@ def main():
         if resolution == "100m":
             suffix += "_100m"
         run_name = f"{prefix}{args['slice_name']}_{width}_{pop_target}{suffix}"
-        args["output"] = Path("data/output/v3") / run_name
+        args["output"] = DEFAULT_OUTPUT / run_name
 
     output = args["output"].parent.resolve() / args["output"].name
     mode = "population heatmap" if args["raw"] else "binary population map"
