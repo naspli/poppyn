@@ -1,5 +1,6 @@
 """Read WorldPop counts into aligned, population-preserving display grids."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 import math
@@ -15,6 +16,29 @@ from .projection import (
     equal_earth_bands,
 )
 from .statics import WORLD_SLICES
+
+
+WORLDPOP_100M_SPACING = 1 / 1200
+WORLDPOP_100M_BOUNDS = (-180, -90, 180, 90)
+
+
+@dataclass(frozen=True)
+class WorldPopMosaic:
+    """Country rasters on a shared WGS 84 grid, with tiles read on demand."""
+
+    paths: tuple[Path, ...]
+    imagewidth = 432_000
+    imagelength = 216_000
+    shape = (imagelength, imagewidth)
+
+
+@contextmanager
+def open_population_grid(source):
+    if isinstance(source, WorldPopMosaic):
+        yield source
+    else:
+        with TiffFile(source) as tiff:
+            yield tiff.pages[0]
 
 
 @dataclass(frozen=True)
@@ -60,8 +84,7 @@ def levels_for_source(source, max_width, pop_target, *, tile_width=None, slice_n
         raise ValueError("--width and --tile-width must be positive")
     if pop_target < 1:
         raise ValueError("--pop-target must be positive")
-    with TiffFile(source) as tiff:
-        page = tiff.pages[0]
+    with open_population_grid(source) as page:
         bounds = raster_bounds(page)
         if azimuthal is not None:
             _, columns = lambert_source_window(page, bounds, azimuthal)
@@ -235,6 +258,8 @@ def longitude_windows(left_edge, step, width, earth):
 
 
 def raster_bounds(page):
+    if isinstance(page, WorldPopMosaic):
+        return WORLDPOP_100M_BOUNDS
     tags = page.geotiff_tags or {}
     if tags.get("GeographicTypeGeoKey") != 4326 or tags.get("GTRasterTypeGeoKey") != 1:
         raise ValueError("expected a WGS 84 GeoTIFF with pixel-area coordinates")
@@ -274,17 +299,17 @@ def remove_water(valid, mask, top, left):
     return None
 
 
-def population_chunks(page, first_row, last_row, column_windows, lake_mask, river_mask):
+def tiff_chunks(page, segments, first_row, last_row, column_windows):
     # Decode at raster precision because tifffile can reject WorldPop's float32 minimum.
     no_data = page.dtype.type(page.tags["GDAL_NODATA"].value.replace(",", "."))
-    for segment, (_, _, top, left, _), _ in page.segments(maxworkers=4):
+    for segment, (_, _, top, left, _), _ in segments:
         if segment is None:
             continue
-        start_y, end_y = max(top, first_row), min(top + segment.shape[1], last_row)
+        start_y, end_y = max(top, first_row), min(top + segment.shape[1], last_row, page.imagelength)
         if start_y >= end_y:
             continue
         for first_column, last_column, shift in column_windows:
-            start_x, end_x = max(left, first_column), min(left + segment.shape[2], last_column)
+            start_x, end_x = max(left, first_column), min(left + segment.shape[2], last_column, page.imagewidth)
             if start_x >= end_x:
                 continue
             values = segment[0, start_y - top:end_y - top, start_x - left:end_x - left, 0]
@@ -292,9 +317,64 @@ def population_chunks(page, first_row, last_row, column_windows, lake_mask, rive
             if np.any(valid & (values < 0)):
                 raise ValueError(f"negative population outside NoData at tile ({top}, {left})")
             if valid.any():
-                in_lake = remove_water(valid, lake_mask, start_y, start_x)
-                in_river = None if river_mask is None else remove_water(valid, river_mask, start_y, start_x)
-                yield values, valid, in_lake, in_river, start_y, start_x, shift
+                yield values, valid, start_y, start_x, shift
+
+
+def window_segments(page, first_row, last_row, columns):
+    if not page.is_tiled:
+        yield from page.segments(maxworkers=4)
+        return
+    tile_height, tile_width = page.tilelength, page.tilewidth
+    tiles_across = math.ceil(page.imagewidth / tile_width)
+    tile_columns = sorted({column for start, stop, _ in columns
+                           for column in range(start // tile_width, (stop - 1) // tile_width + 1)})
+    stream = page.parent.filehandle
+    for row in range(first_row // tile_height, (last_row - 1) // tile_height + 1):
+        for column in tile_columns:
+            index = row * tiles_across + column
+            offset = page.dataoffsets[index]
+            length = page.databytecounts[index]
+            if offset and length:
+                stream.seek(offset)
+                yield page.decode(stream.read(length), index)
+
+
+def mosaic_chunks(mosaic, first_row, last_row, column_windows):
+    for path in mosaic.paths:
+        with TiffFile(path) as tiff:
+            page = tiff.pages[0]
+            validate_population_page(page)
+            west, _, _, north = raster_bounds(page)
+            spacing = page.geotiff_tags["ModelPixelScale"][:2]
+            if not all(math.isclose(step, WORLDPOP_100M_SPACING, rel_tol=1e-6) for step in spacing):
+                raise ValueError(f"expected a 3-arc-second WorldPop grid at {path}")
+            row_offset = (90 - north) / WORLDPOP_100M_SPACING
+            column_offset = (west + 180) / WORLDPOP_100M_SPACING
+            top, left = round(row_offset), round(column_offset)
+            # WorldPop stores approximate GeoTIFF origins, a small fraction of one cell off grid.
+            if max(abs(top - row_offset), abs(left - column_offset)) > 0.01:
+                raise ValueError(f"WorldPop raster is off the shared 3-arc-second grid at {path}")
+
+            row_start = max(0, first_row - top)
+            row_stop = min(page.imagelength, last_row - top)
+            columns = [(max(0, start - left), min(page.imagewidth, stop - left), shift)
+                       for start, stop, shift in column_windows if start < left + page.imagewidth and stop > left]
+            if row_start >= row_stop or not columns:
+                continue
+            segments = window_segments(page, row_start, row_stop, columns)
+            for values, valid, row, column, shift in tiff_chunks(page, segments, row_start, row_stop, columns):
+                yield values, valid, row + top, column + left, shift
+
+
+def population_chunks(page, first_row, last_row, column_windows, lake_mask, river_mask):
+    if isinstance(page, WorldPopMosaic):
+        chunks = mosaic_chunks(page, first_row, last_row, column_windows)
+    else:
+        chunks = tiff_chunks(page, page.segments(maxworkers=4), first_row, last_row, column_windows)
+    for values, valid, row, column, shift in chunks:
+        in_lake = remove_water(valid, lake_mask, row, column)
+        in_river = None if river_mask is None else remove_water(valid, river_mask, row, column)
+        yield values, valid, in_lake, in_river, row, column, shift
 
 
 def lambert_source_window(page, bounds, azimuthal):
@@ -368,14 +448,18 @@ def check_population_totals(grids, retained_total):
             raise ValueError(f"the {counts.shape[1]:,}-pixel map lost population during aggregation")
 
 
-def read_population(source: Path, levels: list[Level], *,
+def validate_population_page(page):
+    if page.axes != "YX" or "GDAL_NODATA" not in page.tags:
+        raise ValueError("expected a single-channel population raster with a NoData tag")
+
+
+def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
                     slice_name="world", slice_window=None, slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
                     river_polygons=None):
     """Stream decoded TIFF tiles once and reduce each requested level directly."""
-    with TiffFile(source) as tiff:
-        page = tiff.pages[0]
-        if page.axes != "YX" or "GDAL_NODATA" not in page.tags:
-            raise ValueError("expected a single-channel population raster with a NoData tag")
+    with open_population_grid(source) as page:
+        if not isinstance(page, WorldPopMosaic):
+            validate_population_page(page)
         bounds = raster_bounds(page)
         raster_west, _, raster_east, _ = bounds
         lake_mask = WaterMask(bounds, page.shape, lakes.read_polygons(lakes.LAKES_PATH),
@@ -383,9 +467,10 @@ def read_population(source: Path, levels: list[Level], *,
         river_mask = None
         if river_polygons is not None:
             # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
-            spacings = page.geotiff_tags["ModelPixelScale"][:2]
-            if not all(math.isclose(step, 1 / 1200, rel_tol=0.01) for step in spacings):
-                raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
+            if not isinstance(page, WorldPopMosaic):
+                spacings = page.geotiff_tags["ModelPixelScale"][:2]
+                if not all(math.isclose(step, WORLDPOP_100M_SPACING, rel_tol=0.01) for step in spacings):
+                    raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
             river_mask = WaterMask(bounds, page.shape, river_polygons, shoreline_band=0)
         if azimuthal is not None:
             return read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_mask)
