@@ -286,7 +286,7 @@ class OutputTests(TestCase):
             for level in report["levels"]:
                 self.assertEqual(level["width"], level["height"])
                 self.assertAlmostEqual(level["aggregatedPopulation"], report["sourcePopulation"])
-            output = root / "data/output/v4/raw_london-england-united-kingdom_29_1_lambert-azimuthal_100m"
+            output = root / "data/output/v4/raw_london_29_1_lambert-azimuthal_100m"
             with Image.open(output / "poppyn-map.png") as image:
                 self.assertEqual(image.size, (29, 29))
             manifest = json.loads((output / "tiles_16/manifest.json").read_text())
@@ -302,7 +302,7 @@ class OutputTests(TestCase):
                                   step=0.05, west=-1.5, north=53)
             script = Path(__file__).resolve().parents[1] / "run_all.py"
             result = subprocess.run([sys.executable, "-B", str(script), str(source),
-                                     "--slice", "Londn", "--raw", "--width", "29", "--pop-target", "1",
+                                     "--slice", "Londn, England", "--raw", "--width", "29", "--pop-target", "1",
                                      "--report", str(report_path)], cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Matched London, England, United Kingdom", result.stdout)
@@ -311,9 +311,30 @@ class OutputTests(TestCase):
             # 0.72° of longitude on each side at this scale.
             self.assertEqual(report["sourceWindow"], [20, 39, 13, 42])
             self.assertAlmostEqual(report["sourcePopulation"], 551)
-            image_path = root / "data/output/v4/raw_london-england-united-kingdom_29_1/poppyn-map.png"
+            image_path = root / "data/output/v4/raw_londn-england_29_1/poppyn-map.png"
             with Image.open(image_path) as image:
                 self.assertEqual(image.size, (29, 19))
+
+    def test_cli_annotation_uses_its_own_output_directory(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "population.tif"
+            write_population_tiff(source, np.ones((64, 128), dtype=np.float32))
+            script = Path(__file__).resolve().parents[1] / "run_all.py"
+            command = [sys.executable, "-B", str(script), str(source), "--raw", "--width", "128",
+                       "--pop-target", "100"]
+            output = root / "data/output/v4"
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plain = output / "raw_world_128_100/poppyn-map.png"
+            plain_bytes = plain.read_bytes()
+            result = subprocess.run([*command, "--annotated"], cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            annotated = output / "raw_world_128_100_annotated/poppyn-map.png"
+            with Image.open(annotated) as image:
+                self.assertEqual(image.size, (128, 64))
+                self.assertEqual(image.mode, "RGB")
+            self.assertEqual(plain.read_bytes(), plain_bytes)
 
     def test_inland_nodata_has_its_own_colour_on_maps_and_tiles(self):
         with TemporaryDirectory() as directory:
@@ -405,6 +426,22 @@ class OutputTests(TestCase):
                 self.assertEqual(colours.getpixel((8, 7)), LAND)
             with Image.open(root / "masked/tiles_16/0/0/0.png") as image:
                 self.assertEqual(image.convert("RGB").getpixel((7, 7)), WATER)
+
+            # Both coarse pixels contain a valid bank cell and are centred in the river.
+            values.fill(0)
+            values[6, 6] = 10
+            values[10, 6] = 100
+            write_population_tiff(source, values, step=step, west=west, north=north)
+            coarse = generate(source, root / "mixed", [Level(8, 8, 100)], rivers=rivers,
+                              tile_width=8, colour_nodata=True)
+            self.assertEqual(coarse["levels"][0]["aggregatedPopulation"], 110)
+            self.assertEqual(coarse["levels"][0]["marks"], 1)
+            for image_path in ("poppyn-map.png", "tiles_8/0/0/0.png"):
+                with Image.open(root / "mixed" / image_path) as image:
+                    colours = image.convert("RGB")
+                    self.assertEqual(colours.getpixel((3, 3)), WATER)
+                    self.assertEqual(colours.getpixel((3, 5)), MARK)
+                    self.assertEqual(colours.getpixel((4, 3)), LAND)
 
             write_population_tiff(source, values, step=10 * step, west=west, north=north)
             with self.assertRaisesRegex(ValueError, "requires a 100 m WorldPop source"):

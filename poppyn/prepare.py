@@ -15,7 +15,7 @@ import numpy as np
 from . import lakes
 from .basemap import Basemap
 from .cache import ArrayCache, cache_key, file_digest
-from .cities import CITY_HALF_SIZE_KM, find_city
+from .cities import CITY_HALF_SIZE_KM, find_city, normalise
 from .output import catalogue_stage, publish_catalogue, write_json
 from .population import Population, levels_for_source, read_population
 from .projection import (
@@ -234,7 +234,12 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
     for split, (level, (counts, land)) in enumerate(zip(levels, population.grids)):
         metadata = level.metadata()
         outside = None if earth is None else earth.outside(level.width, level.height) & ~land
-        display_land = basemap.land_mask(level.width, level.height)
+        display_land, river_pixels = basemap.masks(level.width, level.height)
+        display_land |= land
+        if river_pixels is not None:
+            if raw:
+                river_pixels &= ~land  # Keep estimated population visible in the heatmap.
+            display_land &= ~river_pixels
         no_coverage = None
         if colour_nodata:
             no_coverage = display_land & ~land
@@ -242,7 +247,6 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
                 no_coverage &= ~outside
             if not no_coverage.any():
                 no_coverage = None
-        display_land |= land
         if raw:
             print(f"Colouring the {level.width:,} by {level.height:,} map by estimated population.", flush=True)
             image, maximum = heatmap_image(counts, display_land, outside=outside, no_coverage=no_coverage)
@@ -376,7 +380,10 @@ def main():
             suffix += "_100m"
         if args["rivers"] is not None:
             suffix += "_rivers"
-        run_name = f"{prefix}{args['slice_name']}_{width}_{pop_target}{suffix}"
+        if args["annotated"]:
+            suffix += "_annotated"
+        output_slice = normalise(query).replace(" ", "-") if city is not None else args["slice_name"]
+        run_name = f"{prefix}{output_slice}_{width}_{pop_target}{suffix}"
         args["output"] = DEFAULT_OUTPUT / run_name
 
     output = args["output"].parent.resolve() / args["output"].name
