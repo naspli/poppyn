@@ -1,4 +1,4 @@
-"""Rasterise geographic land and lake outlines for the map background."""
+"""Rasterise geographic land and water outlines for the map background."""
 
 import math
 
@@ -23,8 +23,15 @@ class Basemap:
         self.rivers = river_polygons
 
     def land_mask(self, width, height):
+        land, rivers = self.masks(width, height)
+        if rivers is not None:
+            land &= ~rivers
+        return land
+
+    def masks(self, width, height):
+        """Return the land and optional river masks on the output grid."""
         if self.azimuthal is not None:
-            return self.azimuthal_land_mask(width, height)
+            return self.azimuthal_masks(width, height)
         west, south, east, north = self.bounds
         if self.earth is not None:
             left, bottom, right, top = self.earth.bounds
@@ -43,30 +50,32 @@ class Basemap:
             row_left = np.full(height, west)
             steps = np.full(height, (east - west) / width)
 
-        return self.draw_land(width, latitudes, row_left, steps, west, east)
+        return self.draw_masks(width, latitudes, row_left, steps, west, east)
 
-    def draw_land(self, width, latitudes, row_left, steps, west, east):
-        mask = np.zeros((latitudes.size, width), dtype=bool)
-        paint_polygons(mask, self.land, latitudes, row_left, steps, west, east, True)
-        paint_polygons(mask, self.lakes, latitudes, row_left, steps, west, east, False)
+    def draw_masks(self, width, latitudes, row_left, steps, west, east):
+        land = np.zeros((latitudes.size, width), dtype=bool)
+        paint_polygons(land, self.land, latitudes, row_left, steps, west, east, True)
+        paint_polygons(land, self.lakes, latitudes, row_left, steps, west, east, False)
+        rivers = None
         if self.rivers is not None:
-            paint_polygons(mask, self.rivers, latitudes, row_left, steps, west, east, False)
-        return mask
+            rivers = np.zeros_like(land)
+            paint_polygons(rivers, self.rivers, latitudes, row_left, steps, west, east, True)
+        return land, rivers
 
-    def azimuthal_land_mask(self, width, height):
+    def azimuthal_masks(self, width, height):
         # Draw the local outlines at a finer geographic resolution, then sample at output pixel centres.
         west, south, east, north = self.azimuthal.geographic_bounds
         columns, rows = 4 * width, 4 * height
         dx, dy = (east - west) / columns, (north - south) / rows
-        geographic = self.draw_land(columns, row_centres(north, south, rows),
-                                    np.full(rows, west), np.full(rows, dx), west, east)
+        land, rivers = self.draw_masks(columns, row_centres(north, south, rows),
+                                       np.full(rows, west), np.full(rows, dx), west, east)
         left, bottom, right, top = self.azimuthal.bounds
         x = row_centres(left, right, width)
         y = row_centres(top, bottom, height)
         longitude, latitude = self.azimuthal.inverse(x[None, :], y[:, None])
         column = np.clip(((longitude - west) / dx).astype(np.intp), 0, columns - 1)
         row = np.clip(((north - latitude) / dy).astype(np.intp), 0, rows - 1)
-        return geographic[row, column]
+        return land[row, column], None if rivers is None else rivers[row, column]
 
 
 def row_centres(top, bottom, height):

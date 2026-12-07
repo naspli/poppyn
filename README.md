@@ -41,7 +41,7 @@ pixi run --locked generate --width 7680 --pop-target 62500 --annotated
 
 By default, this reads the global 1 km GeoTIFF from `data/raw/` and runs `.pixi/poppyn-redistribute`. If the data file is missing, Poppyn prints the download command and exits. Run `pixi run --locked build-gpu` if the executable is missing. Supply an explicit GeoTIFF as the first positional argument or use `--gpu PATH` to override these paths.
 
-`--width` sets the map width in pixels. The height follows the source window's aspect ratio. `--pop-target` sets how many people a bright pixel represents. The example writes `data/output/v4/world_7680_62500/poppyn-map.png`. Add `--annotated` to draw a translucent title, population scale, image dimensions, pixel area and credits directly on that PNG. Published maps from older versions keep their original paths under `data/output/`.
+`--width` sets the map width in pixels. The height follows the source window's aspect ratio. `--pop-target` sets how many people a bright pixel represents. The example writes `data/output/v4/world_7680_62500_annotated/poppyn-map.png`. The `--annotated` option adds `_annotated` to the default directory name and draws a translucent title, population scale, image dimensions, pixel area and credits directly on the PNG. Published maps from older versions keep their original paths under `data/output/`.
 
 Before projection and downsampling, Poppyn masks open lakes using the bundled Natural Earth 1:10 million lake outlines. It keeps the original WorldPop estimates within two source cells of a mapped shoreline, including around islands. A cell is masked when its centre and all the centres in its surrounding 5 × 5 neighbourhood are in mapped water. The population estimates in those cells are removed from the total, and `--report` records the reduction as `lakePopulationRemovedPeople`. This applies to binary maps and raw heatmaps. [Natural Earth v5.1.2 source](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_lakes.geojson) · [Public domain terms](https://www.naturalearthdata.com/about/terms-of-use/)
 
@@ -57,7 +57,7 @@ Add `--projection equal-area` to use the cylindrical equal-area projection EPSG:
 pixi run --locked generate --width 7680 --pop-target 62500 --projection equal-area --annotated
 ```
 
-This writes `data/output/v4/world_7680_62500_equal-area/poppyn-map.png`. The projection works with named and custom slices, raw heatmaps and tiles. Projected tile manifests and reports record the `crs` and `projectedBounds` in metres. The `bounds` field in tile manifests still gives the source window in longitude and latitude. `--projection geographic` is the default.
+This writes `data/output/v4/world_7680_62500_equal-area_annotated/poppyn-map.png`. The projection works with named and custom slices, raw heatmaps and tiles. Projected tile manifests and reports record the `crs` and `projectedBounds` in metres. The `bounds` field in tile manifests still gives the source window in longitude and latitude. `--projection geographic` is the default.
 
 Use `--projection equal-earth` for the curved Equal Earth outline. The world map extends to both poles, and the area beyond its outline has a separate background shade. Redistribution stops at the curved world seam. [Equal Earth reference](https://proj.org/en/stable/operations/projections/eqearth.html)
 
@@ -65,7 +65,7 @@ Use `--projection equal-earth` for the curved Equal Earth outline. The world map
 pixi run --locked generate --width 7680 --pop-target 62500 --projection equal-earth --annotated
 ```
 
-This writes `data/output/v4/world_7680_62500_equal-earth/poppyn-map.png`. For a named or custom slice, Equal Earth uses the slice’s midpoint longitude as its central meridian. The output uses the smallest projected rectangle enclosing the slice. Population in the extra area, including across the antimeridian where applicable, enters the run. The report and tile manifest record the central meridian and projected extent. The report's `sourceWindow` gives the slice's source pixel indices before projection.
+This writes `data/output/v4/world_7680_62500_equal-earth_annotated/poppyn-map.png`. For a named or custom slice, Equal Earth uses the slice’s midpoint longitude as its central meridian. The output uses the smallest projected rectangle enclosing the slice. Population in the extra area, including across the antimeridian where applicable, enters the run. The report and tile manifest record the central meridian and projected extent. The report's `sourceWindow` gives the slice's source pixel indices before projection.
 
 Equal Earth divides each source row into two latitude bands and uses their mean projected width to approximate the curved cell edges. Each band retains its ground area, and the aggregate is checked against the population included in the projected frame at every resolution.
 
@@ -99,7 +99,7 @@ Use `--slice London` to look up a city and select approximately 50 km in each di
 pixi run --locked generate --slice London --width 120 --pop-target 5000 --projection lambert-azimuthal
 ```
 
-City lookup works offline and tolerates missing accents and minor spelling errors. An exact match takes priority, with the most populous city chosen when several share a name. Use a region or country to select a namesake, for example `--slice "London, Ontario"` or `--slice "London, Canada"`. Poppyn prints the chosen city's full name and coordinates. The example writes to `data/output/v4/london-england-united-kingdom_120_5000_lambert-azimuthal/poppyn-map.png`. Different spellings that match the same city use the same output directory.
+City lookup works offline and tolerates missing accents and minor spelling errors. An exact match takes priority, with the most populous city chosen when several share a name. Use a region or country to select a namesake, for example `--slice "London, Ontario"` or `--slice "London, Canada"`. Poppyn prints the chosen city's full name and coordinates. The output directory uses the entered slice name, lowercased with spaces and commas replaced by hyphens, so the example writes to `data/output/v4/london_120_5000_lambert-azimuthal/poppyn-map.png`. A qualified name such as `London, Ontario` uses `london-ontario`.
 
 Place names and coordinates © GeoNames, licensed under CC BY 4.0. The bundled catalogue comes from the 23 November 2026 GeoNames `cities5000` snapshot used by The Shape of Daylight. It retains names, regions, countries and coordinates in population order and omits the time zone column. [Source snapshot](https://github.com/naspli/nasplitech/blob/103d51fd3c5cab5df38e827693128b0b571f5a8e/projects/daylight/data/cities.json) · [GeoNames data](https://download.geonames.org/export/dump/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
@@ -130,7 +130,7 @@ pixi run --locked generate --slice London --resolution 100m --projection lambert
   --width 1000 --pop-target 500 --rivers data/raw/london-rivers.geojson
 ```
 
-Poppyn adds the polygons to the Natural Earth water background and excludes source cells whose centres fall inside the river before projection. Rivers use the mapped banks directly so narrow channels can register. Lakes keep their two-cell shoreline band. At output scale a pixel can still receive population if it overlaps valid bank cells. The report records estimates removed by rivers as `riverPopulationRemovedPeople`, excluding any estimates already accounted for by the lake mask.
+Poppyn adds the polygons to the Natural Earth water background and excludes source cells whose centres fall inside the river before projection. Rivers use the mapped banks directly so narrow channels can register. Lakes keep their two-cell shoreline band. At output scale a pixel can still receive population if it overlaps valid bank cells. On binary maps, unlit pixels centred in the river use the water colour and bright pixels remain visible. Raw heatmaps show the retained population estimates in those mixed pixels. The report records estimates removed by rivers as `riverPopulationRemovedPeople`, excluding any estimates already accounted for by the lake mask.
 
 River outlines © OpenStreetMap contributors, available under the ODbL. Poppyn adds credit to annotated maps and PNG metadata. Include visible attribution alongside any unannotated maps or tiles you publish. [OpenStreetMap copyright and licence](https://www.openstreetmap.org/copyright)
 
@@ -145,7 +145,7 @@ pixi run --locked generate --slice "Tokyo Region" --slice-idx 4500 6500 37100 39
 
 ### Raw heatmaps and reruns
 
-Run the same command with `--raw` to export a heatmap of people per pixel after applying the water mask and before redistribution. It uses a logarithmic colour scale and runs without a GPU executable. The world command with `--raw` writes `data/output/v4/raw_world_7680_62500/poppyn-map.png`. Annotation and tiling options also work with this export.
+Add `--raw` to export a heatmap of people per pixel after applying the water mask and before redistribution. It uses a logarithmic colour scale and runs without a GPU executable. The world command with both `--raw` and `--annotated` writes `data/output/v4/raw_world_7680_62500_annotated/poppyn-map.png`. Tiling also works with this export.
 
 Poppyn stores aggregated grids and solved binary maps in the existing `data/cache/v3/` directory. Cache keys include the source contents, lake outlines, any river polygons, the window, the resolutions and the relevant code. A change to the rounding code invalidates solved maps. Annotation and `--colour-nodata` reuse the solved map, and a raw export can reuse the aggregated grids. Rerunning replaces the generated map and tile set with the files requested by the latest command. Use `--force-rerun` to recompute and refresh the cache as well.
 
