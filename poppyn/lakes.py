@@ -1,4 +1,4 @@
-"""Identify open lake water on the source grid using Natural Earth outlines."""
+"""Rasterise water polygons on the source grid."""
 
 import gzip
 import json
@@ -13,24 +13,25 @@ LAKES_PATH = Path(__file__).with_name("data") / "ne_10m_lakes.geojson.gz"
 SHORELINE_BAND = 2
 
 
-class LakeMask:
-    def __init__(self, bounds, shape):
+class WaterMask:
+    def __init__(self, bounds, shape, polygons, *, shoreline_band):
         self.west, south, east, self.north = bounds
         height, width = shape
         self.dx = (east - self.west) / width
         self.dy = (self.north - south) / height
-        self.bounds, self.polygons = read_polygons(LAKES_PATH)
+        self.bounds, self.polygons = polygons
+        self.shoreline_band = shoreline_band
 
     def interior(self, top, left, shape):
         """Return an open-water mask, reading the shoreline band beyond crop and tile edges."""
         height, width = shape
-        band = SHORELINE_BAND
+        band = self.shoreline_band
         longitudes = self.west + (np.arange(left - band, left + width + band) + 0.5) * self.dx
         latitudes = self.north - (np.arange(top - band, top + height + band) + 0.5) * self.dy
         west, south, east, north = self.bounds.T
         latitudes_overlap = (south <= latitudes[0]) & (north >= latitudes[-1])
         water = None
-        # The lake polygons use longitudes in [-180, 180]. A padded chunk can cross that seam.
+        # The polygons use longitudes in [-180, 180]. A padded chunk can cross that seam.
         for turn in range(math.floor((longitudes[0] + 180) / 360), math.floor((longitudes[-1] + 180) / 360) + 1):
             xs = longitudes - 360 * turn
             indices = np.flatnonzero(latitudes_overlap & (west <= xs[-1]) & (east >= xs[0]))
@@ -40,9 +41,9 @@ class LakeMask:
                 water = np.zeros((latitudes.size, longitudes.size), dtype=bool)
             for index in indices:
                 fill_polygon(water, xs, latitudes, *self.polygons[index])
-        if water is None:
-            return None
-        # Keep a cell as open water only when its entire 5-by-5 neighbourhood is water.
+        if water is None or not band:
+            return water
+        # Keep a cell as open water only when its entire neighbourhood is water.
         size = 2 * band + 1
         water = sliding_window_view(water, size, axis=1).all(axis=-1)
         return sliding_window_view(water, size, axis=0).all(axis=-1)
@@ -50,16 +51,21 @@ class LakeMask:
 
 def read_polygons(path):
     """Read the geographic bounds and paired edge endpoints for each polygon."""
-    with gzip.open(path, "rt", encoding="utf-8") as source:
-        features = json.load(source)["features"]
+    open_file = gzip.open if path.suffix == ".gz" else open
+    with open_file(path, "rt", encoding="utf-8") as source:
+        collection = json.load(source)
+    if not isinstance(collection, dict) or not isinstance(collection.get("features"), list):
+        raise ValueError(f"expected a GeoJSON feature collection in {path}")
     bounds, polygons = [], []
-    for feature in features:
-        geometry = feature["geometry"]
+    for feature in collection["features"]:
+        geometry = feature.get("geometry") or {}
+        if geometry.get("type") not in ("Polygon", "MultiPolygon"):
+            raise ValueError(f"expected only Polygon or MultiPolygon features in {path}")
         parts = geometry["coordinates"]
         if geometry["type"] == "Polygon":
             parts = [parts]
         for polygon in parts:
-            rings = [np.asarray(ring) for ring in polygon]
+            rings = [np.asarray(ring, dtype=np.float64)[:, :2] for ring in polygon]
             vertices = np.concatenate(rings)
             bounds.append([*vertices.min(axis=0), *vertices.max(axis=0)])
             polygons.append((np.concatenate([ring[:-1] for ring in rings]),

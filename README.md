@@ -47,7 +47,7 @@ Before projection and downsampling, Poppyn masks open lakes using the bundled Na
 
 Downsampling shares each remaining WorldPop cell's population among the output cells it overlaps, in proportion to the overlap in the raster grid. This assumes an even spread within each source cell and preserves the corrected total. An output cell can receive population during redistribution if it overlaps a valid, unmasked source cell, including one with zero estimated population.
 
-The map background also uses the Natural Earth 1:10 million land and lake outlines. Inland cells with missing population data use the same colour as empty land. The outlines are drawn on each output grid for both binary maps and heatmaps. Annotated maps credit Natural Earth in the footer. [Land outlines](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_land.geojson) · [Lake outlines](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_lakes.geojson) · [Public domain terms](https://www.naturalearthdata.com/about/terms-of-use/)
+Inland pixels with no valid WorldPop coverage use the empty-land colour by default. Add `--colour-nodata` to shade those pixels in a colour between land and sea on binary maps and heatmaps. Natural Earth land and lake outlines identify the water background. A pixel with a valid zero population is eligible and uses the empty-land colour when unlit. Valid WorldPop coverage after water masking determines population eligibility in both colour schemes. [Natural Earth land outlines](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_land.geojson)
 
 ### Optional projection
 
@@ -112,6 +112,30 @@ pixi run --locked generate --slice London --resolution 100m --projection lambert
 
 The country lookup pairs GeoNames country names with the three-letter codes published in the 2025 WorldPop directory. For a crop spanning countries, pass a locally mosaicked GeoTIFF as the first positional argument. [GeoNames country codes](https://download.geonames.org/export/dump/countryInfo.txt) · [2025 WorldPop directory](https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/2025/)
 
+### Optional river mask for 100 m sources
+
+Pass `--rivers PATH` with a local WGS 84 GeoJSON or compressed GeoJSON (`.geojson.gz`) containing OpenStreetMap river polygons. Include the mapped water between the banks as Polygon or MultiPolygon features, with holes for islands. The option works with `--resolution 100m` and explicit WorldPop GeoTIFFs on the same three-arc-second grid. It adds `_rivers` to the default output directory name. Generation reads the local file and works offline.
+
+For example, this command exports the river polygons around the 100 km London crop from Geofabrik's Postpass service. The four numbers are the west, south, east and north bounds in degrees. Keep the returned file, which includes the OSM snapshot timestamp, to reproduce the run. `--report` records its filename and SHA-256 checksum. A river-only GeoJSON exported from a dated Geofabrik download also works. [Geofabrik Postpass](https://postpass.geofabrik.de/) · [Geofabrik regional extracts](https://download.geofabrik.de/)
+
+```sh
+mkdir -p data/raw
+curl -fSsG 'https://postpass.geofabrik.de/api/interpreter' \
+  --data-urlencode "q=SELECT osm_type, osm_id, geom FROM postpass_polygon
+    WHERE geom && ST_MakeEnvelope(-0.88, 51.04, 0.62, 51.98, 4326)
+    AND ((tags->>'natural' = 'water' AND tags->>'water' = 'river') OR tags->>'waterway' = 'riverbank')" \
+  -o data/raw/london-rivers.geojson
+
+pixi run --locked generate --slice London --resolution 100m --projection lambert-azimuthal \
+  --width 1000 --pop-target 500 --rivers data/raw/london-rivers.geojson
+```
+
+Poppyn adds the polygons to the Natural Earth water background and excludes source cells whose centres fall inside the river before projection. Rivers use the mapped banks directly so narrow channels can register. Lakes keep their two-cell shoreline band. At output scale a pixel can still receive population if it overlaps valid bank cells. The report records estimates removed by rivers as `riverPopulationRemovedPeople`, excluding any estimates already accounted for by the lake mask.
+
+River outlines © OpenStreetMap contributors, available under the ODbL. Poppyn adds credit to annotated maps and PNG metadata. Include visible attribution alongside any unannotated maps or tiles you publish. [OpenStreetMap copyright and licence](https://www.openstreetmap.org/copyright)
+
+### Custom source windows
+
 For a custom slice, provide both a distinct `--slice` name and `--slice-idx TOP BOTTOM LEFT RIGHT`. The indices are zero-based in the source TIFF. The bottom and right limits are exclusive. Names are lowercased and spaces become hyphens in the run directory.
 
 ```sh
@@ -121,8 +145,8 @@ pixi run --locked generate --slice "Tokyo Region" --slice-idx 4500 6500 37100 39
 
 ### Raw heatmaps and reruns
 
-Run the same command with `--raw` to export a heatmap of people per pixel after applying the lake mask and before redistribution. It uses a logarithmic colour scale and runs without a GPU executable. The world command with `--raw` writes `data/output/v4/raw_world_7680_62500/poppyn-map.png`. Annotation and tiling options also work with this export.
+Run the same command with `--raw` to export a heatmap of people per pixel after applying the water mask and before redistribution. It uses a logarithmic colour scale and runs without a GPU executable. The world command with `--raw` writes `data/output/v4/raw_world_7680_62500/poppyn-map.png`. Annotation and tiling options also work with this export.
 
-Poppyn stores aggregated grids and solved binary maps in the existing `data/cache/v3/` directory. Cache keys include the source contents, lake outlines, window, resolutions and the relevant code. A change to the rounding code invalidates solved maps. Annotation reuses the solved map, and a raw export can reuse the aggregated grids. Rerunning replaces the generated map and tile set with the files requested by the latest command. Use `--force-rerun` to recompute and refresh the cache as well.
+Poppyn stores aggregated grids and solved binary maps in the existing `data/cache/v3/` directory. Cache keys include the source contents, lake outlines, any river polygons, the window, the resolutions and the relevant code. A change to the rounding code invalidates solved maps. Annotation and `--colour-nodata` reuse the solved map, and a raw export can reuse the aggregated grids. Rerunning replaces the generated map and tile set with the files requested by the latest command. Use `--force-rerun` to recompute and refresh the cache as well.
 
 `pixi run --locked generate --help` lists all options for the `run_all.py` entry point.

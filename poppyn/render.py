@@ -9,27 +9,35 @@ from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 WATER = (10, 16, 18)
 LAND = (25, 42, 45)
+NO_COVERAGE = (18, 29, 32)
 MARK = (255, 246, 228)
 OUTSIDE = (33, 33, 39)
 MAP_FILENAME = "poppyn-map.png"
+OSM_RIVER_CREDIT = "River outlines © OpenStreetMap contributors · https://www.openstreetmap.org/copyright"
 HEAT_COLOURS = np.array([LAND, (23, 101, 103), (69, 169, 143), (225, 155, 83), MARK])
 
 
-def binary_image(land, marks, *, outside=None):
-    pixels = np.where(marks, 2, land).astype(np.uint8)
-    palette = (*WATER, *LAND, *MARK)
+def _map_image(pixels, palette, *, outside, no_coverage):
     if outside is not None:
-        pixels[outside] = 3
-        palette += OUTSIDE
+        pixels[outside] = len(palette) // 3
+        palette.extend(OUTSIDE)
+    if no_coverage is not None:
+        pixels[no_coverage] = len(palette) // 3
+        palette.extend(NO_COVERAGE)
     image = Image.fromarray(pixels)
     image.putpalette(palette)
     return image
 
 
-def heatmap_image(counts, land, *, outside=None):
+def binary_image(land, marks, *, outside=None, no_coverage=None):
+    pixels = np.where(marks, 2, land).astype(np.uint8)
+    return _map_image(pixels, [*WATER, *LAND, *MARK], outside=outside, no_coverage=no_coverage)
+
+
+def heatmap_image(counts, land, *, outside=None, no_coverage=None):
     maximum = float(counts.max())
     intensities = np.log1p(counts)
-    steps = 255 if outside is None else 254
+    steps = 255 - (outside is not None) - (no_coverage is not None)
     if maximum:
         intensities /= math.log1p(maximum)
         intensities *= steps - 1
@@ -38,16 +46,23 @@ def heatmap_image(counts, land, *, outside=None):
     samples = np.linspace(0, 1, steps)
     gradient = np.column_stack([np.interp(samples, colours, channel) for channel in HEAT_COLOURS.T])
     palette = [*WATER, *np.rint(gradient).astype(np.uint8).ravel()]
-    if outside is not None:
-        pixels[outside] = 255
-        palette.extend(OUTSIDE)
-    image = Image.fromarray(pixels)
-    image.putpalette(palette)
-    return image, maximum
+    return _map_image(pixels, palette, outside=outside, no_coverage=no_coverage), maximum
 
 
-def write_tiles(directory, image, *, tile_width, bits):
+def _png_bits(image):
+    colours = len(image.getpalette() or ()) // 3
+    if colours <= 4:
+        return 2
+    return 4 if colours <= 16 else 8
+
+
+def write_tiles(directory, image, *, tile_width, bits=None, attribution=None):
+    if bits is None:
+        bits = _png_bits(image)
     directory.mkdir(parents=True)
+    metadata = PngImagePlugin.PngInfo()
+    if attribution:
+        metadata.add_text("Attribution", attribution)
     tiles = 0
     byte_count = 0
     for x, left in enumerate(range(0, image.width, tile_width)):
@@ -56,7 +71,7 @@ def write_tiles(directory, image, *, tile_width, bits):
         for y, top in enumerate(range(0, image.height, tile_width)):
             tile = image.crop((left, top, min(left + tile_width, image.width), min(top + tile_width, image.height)))
             path = column / f"{y}.png"
-            tile.save(path, bits=bits)
+            tile.save(path, bits=bits, pnginfo=metadata)
             tiles += 1
             byte_count += path.stat().st_size
     return tiles, byte_count
@@ -75,7 +90,7 @@ def caption_font(size, bold=False):
 
 
 def annotate(image, title, subtitle, details, bounds, *, projected_bounds=None,
-             projection_name="Cylindrical equal-area", source_credit=None):
+             projection_name="Cylindrical equal-area", source_credit=None, river_credit=None):
     if projected_bounds is None:
         west, south, east, north = bounds
         latitude = (south + north) / 2
@@ -96,7 +111,8 @@ def annotate(image, title, subtitle, details, bounds, *, projected_bounds=None,
     credits = (
         f"{image.width:,} × {image.height:,} px · {area_caption}",
         source_credit,
-        "Land boundary from Natural Earth",
+        "Land and lake outlines from Natural Earth",
+        river_credit,
         "Poppyn by naspli.io · github.com/naspli/poppyn",
     )
     footer = [(line, 0.34, False, 115) for line in credits if line]
@@ -126,7 +142,9 @@ def annotate(image, title, subtitle, details, bounds, *, projected_bounds=None,
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
-def write_map(path, image, *, raw):
+def write_map(path, image, *, raw, attribution=None):
     metadata = PngImagePlugin.PngInfo()
     metadata.add_text("poppyn-kind", "raw" if raw else "binary")
-    image.save(path, bits=8 if raw else 2, pnginfo=metadata)
+    if attribution:
+        metadata.add_text("Attribution", attribution)
+    image.save(path, bits=_png_bits(image), pnginfo=metadata)

@@ -23,7 +23,7 @@ from poppyn.population import Bins, Level, levels_for_source, read_population
 from poppyn.prepare import generate
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
 from poppyn.redistribution import _hilbert_tiles, gather, round_marks, settle
-from poppyn.render import LAND, MARK, OUTSIDE, WATER, annotate, binary_image, write_tiles
+from poppyn.render import LAND, MARK, NO_COVERAGE, OUTSIDE, WATER, annotate, binary_image, write_tiles
 
 
 def write_population_tiff(path, counts, nodata="-9999", *, step=0.25, west=12, north=33):
@@ -315,15 +315,17 @@ class OutputTests(TestCase):
             with Image.open(image_path) as image:
                 self.assertEqual(image.size, (29, 19))
 
-    def test_nodata_land_has_land_colour_and_never_receives_a_mark(self):
+    def test_inland_nodata_has_its_own_colour_on_maps_and_tiles(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "population.tif"
             values = np.full((16, 16), -9999, dtype=np.float32)
             values[4, 4] = 100
+            values[8, 4] = 0
+            values[8, 8] = 50
             write_population_tiff(source, values, step=1, west=-8, north=8)
             land_path, lake_path = (root / f"{name}.geojson.gz" for name in ("land", "lake"))
-            for path, extent in ((land_path, 6), (lake_path, 2)):
+            for path, extent in ((land_path, 6), (lake_path, 3)):
                 ring = [[-extent, -extent], [extent, -extent], [extent, extent], [-extent, extent], [-extent, -extent]]
                 with gzip.open(path, "wt", encoding="utf-8") as file:
                     json.dump({"features": [{"geometry": {"type": "Polygon", "coordinates": [ring]}}]}, file)
@@ -334,19 +336,79 @@ class OutputTests(TestCase):
                     for raw in (False, True):
                         with self.subTest(projection=projection, raw=raw):
                             output = root / f"{projection}-{raw}"
-                            report = generate(source, output, levels, projection=projection, raw=raw)
+                            report = generate(source, output, levels, projection=projection, raw=raw, tile_width=16,
+                                              colour_nodata=True)
+                            self.assertAlmostEqual(report["lakePopulationRemovedPeople"], 50)
                             self.assertAlmostEqual(report["levels"][0]["aggregatedPopulation"], 100)
                             with Image.open(output / "poppyn-map.png") as image:
                                 colours = image.convert("RGB")
                                 middle = image.height // 2
-                                self.assertEqual(colours.getpixel((0, middle)), WATER)  # Ocean.
-                                self.assertEqual(colours.getpixel((3, middle)), LAND)   # NoData on land.
+                                self.assertEqual(colours.getpixel((0, middle)), WATER)  # Sea.
+                                self.assertEqual(colours.getpixel((2, middle)), NO_COVERAGE)  # Inland NoData.
                                 self.assertEqual(colours.getpixel((8, middle)), WATER)  # Lake.
+                                if projection == GEOGRAPHIC:
+                                    self.assertEqual(colours.getpixel((4, middle)), LAND)  # Valid zero.
                                 if not raw:
                                     bright = np.all(np.asarray(colours) == MARK, axis=-1)
                                     self.assertEqual(bright.sum(), 1)
                                     self.assertLess(np.nonzero(bright)[0][0], middle)
                                     self.assertLess(np.nonzero(bright)[1][0], 6)
+                            with Image.open(output / "tiles_16/0/0/0.png") as tile:
+                                self.assertEqual(tile.convert("RGB").getpixel((2, middle)), NO_COVERAGE)
+                                self.assertEqual(tile.convert("RGB").getpixel((8, middle)), WATER)
+                            default = generate(source, output, levels, projection=projection, raw=raw)
+                            self.assertAlmostEqual(default["levels"][0]["aggregatedPopulation"], 100)
+                            with Image.open(output / "poppyn-map.png") as image:
+                                self.assertEqual(image.convert("RGB").getpixel((2, middle)), LAND)
+                                self.assertEqual(image.convert("RGB").getpixel((8, middle)), WATER)
+
+    def test_river_banks_and_island_are_respected_before_aggregation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "population.tif"
+            rivers = root / "rivers.geojson"
+            step = 1 / 1200
+            west, north = 12, 33
+            values = np.zeros((16, 16), dtype=np.float32)
+            values[7, 7] = 10  # In the river.
+            values[8, 7] = 20  # On the island.
+            values[9, 8] = 30  # Just outside the river.
+            write_population_tiff(source, values, step=step, west=west, north=north)
+
+            def ring(left, top, right, bottom):
+                return [[west + x * step, north - y * step]
+                        for x, y in ((left, top), (right, top), (right, bottom), (left, bottom), (left, top))]
+
+            rivers.write_text(json.dumps({"type": "FeatureCollection", "features": [{
+                "type": "Feature", "geometry": {"type": "Polygon", "coordinates": [
+                    ring(6.8, 2, 8.2, 14),
+                    ring(6.9, 8, 8.1, 9),
+                ]},
+            }]}), encoding="utf-8")
+            levels = [Level(16, 16, 100)]
+            options = dict(cache_dir=root / "cache", raw=True, tile_width=16, colour_nodata=True)
+            original = generate(source, root / "baseline", levels, **options)
+            self.assertEqual(original["levels"][0]["aggregatedPopulation"], 60)
+            masked = generate(source, root / "masked", levels, rivers=rivers, **options)
+            self.assertEqual(masked["sourcePopulation"], 60)
+            self.assertEqual(masked["riverPopulationRemovedPeople"], 10)
+            self.assertEqual(masked["levels"][0]["aggregatedPopulation"], 50)
+            with patch("poppyn.prepare.read_population", side_effect=AssertionError("re-read source")):
+                reused = generate(source, root / "masked", levels, rivers=rivers, **options)
+            self.assertEqual(reused["riverPopulationRemovedPeople"], 10)
+            with (Image.open(root / "masked/poppyn-map.png") as image,
+                  Image.open(root / "baseline/poppyn-map.png") as baseline):
+                self.assertIn("OpenStreetMap contributors", image.info["Attribution"])
+                colours = image.convert("RGB")
+                self.assertEqual(colours.getpixel((7, 7)), WATER)
+                self.assertEqual(colours.getpixel((7, 8)), baseline.convert("RGB").getpixel((7, 8)))
+                self.assertEqual(colours.getpixel((8, 7)), LAND)
+            with Image.open(root / "masked/tiles_16/0/0/0.png") as image:
+                self.assertEqual(image.convert("RGB").getpixel((7, 7)), WATER)
+
+            write_population_tiff(source, values, step=10 * step, west=west, north=north)
+            with self.assertRaisesRegex(ValueError, "requires a 100 m WorldPop source"):
+                generate(source, root / "invalid", levels, rivers=rivers, **options)
 
     def test_equal_earth_world_distinguishes_outside_from_water(self):
         with TemporaryDirectory() as directory:
