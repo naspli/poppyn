@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 from tifffile import TiffFile
 
-from .lakes import LakeMask
+from . import lakes
+from .lakes import WaterMask
 from .projection import (
     EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, EqualEarth, authalic_q, equal_area_bounds, equal_area_northing,
     equal_earth_bands,
@@ -99,6 +100,7 @@ class Population:
     lake_removed: float
     grids: list[tuple[np.ndarray, np.ndarray]]
     window: tuple[int, int, int, int]
+    river_removed: float = 0
 
 
 class AxisBins:
@@ -262,7 +264,17 @@ def window_bounds(page, bounds, window):
             west + right * scale_x, north - top * scale_y)
 
 
-def population_chunks(page, first_row, last_row, column_windows, lakes):
+def remove_water(valid, mask, top, left):
+    water = mask.interior(top, left, valid.shape)
+    if water is not None:
+        water &= valid
+        if water.any():
+            valid &= ~water
+            return water
+    return None
+
+
+def population_chunks(page, first_row, last_row, column_windows, lake_mask, river_mask):
     # Decode at raster precision because tifffile can reject WorldPop's float32 minimum.
     no_data = page.dtype.type(page.tags["GDAL_NODATA"].value.replace(",", "."))
     for segment, (_, _, top, left, _), _ in page.segments(maxworkers=4):
@@ -280,13 +292,9 @@ def population_chunks(page, first_row, last_row, column_windows, lakes):
             if np.any(valid & (values < 0)):
                 raise ValueError(f"negative population outside NoData at tile ({top}, {left})")
             if valid.any():
-                water = lakes.interior(start_y, start_x, values.shape)
-                removed = None if water is None else water & valid
-                if removed is not None and removed.any():
-                    valid &= ~removed
-                else:
-                    removed = None
-                yield values, valid, removed, start_y, start_x, shift
+                in_lake = remove_water(valid, lake_mask, start_y, start_x)
+                in_river = None if river_mask is None else remove_water(valid, river_mask, start_y, start_x)
+                yield values, valid, in_lake, in_river, start_y, start_x, shift
 
 
 def lambert_source_window(page, bounds, azimuthal):
@@ -300,7 +308,7 @@ def lambert_source_window(page, bounds, azimuthal):
     return (top, bottom, min(left for left, _, _ in columns), max(right for _, right, _ in columns)), columns
 
 
-def read_lambert_population(page, bounds, levels, azimuthal, lakes):
+def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_mask):
     window, columns = lambert_source_window(page, bounds, azimuthal)
     west, south, east, north = bounds
     dx = (east - west) / page.imagewidth
@@ -308,13 +316,20 @@ def read_lambert_population(page, bounds, levels, azimuthal, lakes):
     left, bottom, right, top = azimuthal.bounds
     counts = [np.zeros((level.height, level.width), dtype=np.float64) for level in levels]
     land = [np.zeros(grid.shape, dtype=bool) for grid in counts]
-    retained_total = lake_removed = 0.0
+    retained_total = lake_removed = river_removed = 0.0
     samples = 16
     centres = (np.arange(samples) + 0.5) / samples
 
-    for values, valid, removed, row, col, shift in population_chunks(page, *window[:2], columns, lakes):
-        ys, xs = np.nonzero(valid if removed is None else valid | removed)
+    for values, valid, in_lake, in_river, row, col, shift in population_chunks(
+            page, *window[:2], columns, lake_mask, river_mask):
+        accounted = valid
+        for removed in (in_lake, in_river):
+            if removed is not None:
+                accounted = accounted | removed
+        ys, xs = np.nonzero(accounted)
         is_land = valid[ys, xs]
+        lake_cells = None if in_lake is None else in_lake[ys, xs, None]
+        river_cells = None if in_river is None else in_river[ys, xs, None]
         weight = values[ys, xs].astype(np.float64) / samples**2
         longitude = west + shift + (col + xs[:, None] + centres) * dx
         upper_q = authalic_q(north - (row + ys) * dy)
@@ -325,8 +340,10 @@ def read_lambert_population(page, bounds, levels, azimuthal, lakes):
             inside = (x >= left) & (x < right) & (y > bottom) & (y <= top)
             retained = inside & is_land[:, None]
             retained_total += weight @ retained.sum(axis=1)
-            if removed is not None:
-                lake_removed += weight @ (inside & ~is_land[:, None]).sum(axis=1)
+            if lake_cells is not None:
+                lake_removed += weight @ (inside & lake_cells).sum(axis=1)
+            if river_cells is not None:
+                river_removed += weight @ (inside & river_cells).sum(axis=1)
             sample_rows, sample_columns = np.nonzero(retained)
             relative_x = (x[sample_rows, sample_columns] - left) / (right - left)
             relative_y = (top - y[sample_rows, sample_columns]) / (top - bottom)
@@ -341,7 +358,8 @@ def read_lambert_population(page, bounds, levels, azimuthal, lakes):
 
     grids = list(zip(counts, land))
     check_population_totals(grids, retained_total)
-    return Population(window_bounds(page, bounds, window), retained_total + lake_removed, lake_removed, grids, window)
+    return Population(window_bounds(page, bounds, window), retained_total + lake_removed + river_removed,
+                      lake_removed, grids, window, river_removed)
 
 
 def check_population_totals(grids, retained_total):
@@ -351,7 +369,8 @@ def check_population_totals(grids, retained_total):
 
 
 def read_population(source: Path, levels: list[Level], *,
-                    slice_name="world", slice_window=None, slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None):
+                    slice_name="world", slice_window=None, slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
+                    river_polygons=None):
     """Stream decoded TIFF tiles once and reduce each requested level directly."""
     with TiffFile(source) as tiff:
         page = tiff.pages[0]
@@ -359,9 +378,17 @@ def read_population(source: Path, levels: list[Level], *,
             raise ValueError("expected a single-channel population raster with a NoData tag")
         bounds = raster_bounds(page)
         raster_west, _, raster_east, _ = bounds
-        lakes = LakeMask(bounds, page.shape)
+        lake_mask = WaterMask(bounds, page.shape, lakes.read_polygons(lakes.LAKES_PATH),
+                              shoreline_band=lakes.SHORELINE_BAND)
+        river_mask = None
+        if river_polygons is not None:
+            # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
+            spacings = page.geotiff_tags["ModelPixelScale"][:2]
+            if not all(math.isclose(step, 1 / 1200, rel_tol=0.01) for step in spacings):
+                raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
+            river_mask = WaterMask(bounds, page.shape, river_polygons, shoreline_band=0)
         if azimuthal is not None:
-            return read_lambert_population(page, bounds, levels, azimuthal, lakes)
+            return read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_mask)
         window = source_window(page.shape, bounds, slice_name, slice_window, slice_bounds=slice_bounds)
         first_row, last_row, first_column, last_column = window
         if slice_window is not None or slice_bounds is not None or slice_name != "world":
@@ -381,14 +408,15 @@ def read_population(source: Path, levels: list[Level], *,
             step = (raster_east - raster_west) / page.imagewidth
             column_windows = list(longitude_windows(raster_west, step, page.imagewidth, earth))
             accumulators = [EqualEarthBins(row_edges, level, earth.bounds) for level in levels]
-        retained_total = 0.0
-        lake_removed = 0.0
-        for values, valid, removed, top, left, shift in population_chunks(page, first_row, last_row,
-                                                                        column_windows, lakes):
+        retained_total = lake_removed = river_removed = 0.0
+        for values, valid, in_lake, in_river, top, left, shift in population_chunks(
+                page, first_row, last_row, column_windows, lake_mask, river_mask):
             if earth is None:
                 retained_total += float(np.sum(values, dtype=np.float64, where=valid))
-                if removed is not None:
-                    lake_removed += float(np.sum(values, dtype=np.float64, where=removed))
+                if in_lake is not None:
+                    lake_removed += float(np.sum(values, dtype=np.float64, where=in_lake))
+                if in_river is not None:
+                    river_removed += float(np.sum(values, dtype=np.float64, where=in_river))
                 for bins in accumulators:
                     bins.add(values, valid, top - first_row, left - first_column)
             else:
@@ -400,10 +428,14 @@ def read_population(source: Path, levels: list[Level], *,
                 retained_total += chunk.total(west, east)
                 for bins in accumulators:
                     bins.add(chunk)
-                if removed is not None:
-                    chunk.set_population(values, removed)
+                if in_lake is not None:
+                    chunk.set_population(values, in_lake)
                     lake_removed += chunk.total(west, east)
+                if in_river is not None:
+                    chunk.set_population(values, in_river)
+                    river_removed += chunk.total(west, east)
 
     grids = [(bins.counts, bins.land) for bins in accumulators]
     check_population_totals(grids, retained_total)
-    return Population(bounds, retained_total + lake_removed, lake_removed, grids, window)
+    return Population(bounds, retained_total + lake_removed + river_removed, lake_removed, grids, window,
+                      river_removed)

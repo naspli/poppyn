@@ -13,13 +13,14 @@ LAND_PATH = lakes.LAKES_PATH.with_name("ne_10m_land.geojson.gz")
 
 
 class Basemap:
-    def __init__(self, bounds, projection, earth, *, azimuthal=None):
+    def __init__(self, bounds, projection, earth, *, azimuthal=None, river_polygons=None):
         self.bounds = bounds
         self.projection = projection
         self.earth = earth
         self.azimuthal = azimuthal
         self.land = read_polygons(LAND_PATH)
         self.lakes = read_polygons(lakes.LAKES_PATH)
+        self.rivers = river_polygons
 
     def land_mask(self, width, height):
         if self.azimuthal is not None:
@@ -48,6 +49,8 @@ class Basemap:
         mask = np.zeros((latitudes.size, width), dtype=bool)
         paint_polygons(mask, self.land, latitudes, row_left, steps, west, east, True)
         paint_polygons(mask, self.lakes, latitudes, row_left, steps, west, east, False)
+        if self.rivers is not None:
+            paint_polygons(mask, self.rivers, latitudes, row_left, steps, west, east, False)
         return mask
 
     def azimuthal_land_mask(self, width, height):
