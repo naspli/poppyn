@@ -24,10 +24,10 @@ from .projection import (
 from .redistribution import round_marks, settle
 from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map, write_tiles
 from .sources import (
-    DEFAULT_SOURCE, require_natural_earth, require_river_source, require_worldpop_mosaic,
+    DEFAULT_SOURCE, projected_source_bounds, require_natural_earth, require_river_source, require_worldpop_mosaic,
     require_worldpop_source, source_credit,
 )
-from .statics import WORLD_SLICES
+from .statics import CONTINENTAL_AREAS, REGIONS, WORLD_SLICES
 
 
 DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
@@ -36,8 +36,11 @@ DEFAULT_OUTPUT = Path("data/output/v4")
 # Bump this version when this module changes the cached population grids or their metadata.
 POPULATION_CACHE_VERSION = "96df1c300a59cbdccd02f9735116269d816eac0f26e2dcf2e3d3b1cc683b79bb"
 SLICE_TITLES = {
-    "us": "US", "useastcoast": "US East Coast", "us-west": "US West", "fareast": "Far East", "eastasia": "East Asia",
-    "central-america-caribbean": "Central America and the Caribbean", "kanto": "Kantō",
+    "britain-and-ireland": "Britain and Ireland",
+    "gulf-of-guinea": "Gulf of Guinea",
+    "java-and-bali": "Java and Bali",
+    "rhine-meuse": "Rhine–Meuse",
+    "west-and-central-asia": "West and Central Asia",
 }
 
 
@@ -311,14 +314,19 @@ def main():
                         help="path to the compiled Mojo executable (default: %(default)s)")
     engine.add_argument("--cpu", action="store_true", help="use NumPy instead of the GPU")
     parser.add_argument("--slice", dest="slice_name",
-                        help=f"world, a city, a named region ({', '.join(WORLD_SLICES)}), or a name for --slice-idx")
+                        help=("world, a city, a name for --slice-idx, "
+                              f"a region ({', '.join(REGIONS)}), "
+                              f"or a continental area ({', '.join(CONTINENTAL_AREAS)})"))
     parser.add_argument("--slice-idx", dest="slice_window", type=int, nargs=4,
                         metavar=("TOP", "BOTTOM", "LEFT", "RIGHT"), help="custom half-open source window")
     parser.add_argument("--resolution", choices=("1km", "100m"),
                         help="WorldPop source resolution (default: 1km; 100m combines country files as needed)")
-    parser.add_argument("--width", "--max-width", type=int, required=True, help="width of the map in pixels")
+    grid_size = parser.add_mutually_exclusive_group(required=True)
+    grid_size.add_argument("--width", "--max-width", type=int, help="width of the map in pixels")
+    grid_size.add_argument("--pixel-size", type=int, metavar="METRES",
+                           help="side length of a Lambert Azimuthal pixel at full resolution, in metres")
     parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH, LAMBERT_AZIMUTHAL),
-                        default=GEOGRAPHIC, help="map grid (lambert-azimuthal is for cities; default: %(default)s)")
+                        default=GEOGRAPHIC, help="map grid (default: %(default)s)")
     parser.add_argument("--tile-width", type=int, help="also export tiles of this size at multiple zoom steps")
     parser.add_argument("--pop-target", type=int, required=True, help="people represented by one bright pixel")
     parser.add_argument("--annotated", action="store_true", help="draw a title and credits on the map")
@@ -336,6 +344,12 @@ def main():
     parser.add_argument("--report", type=Path, help="write population accounting and timing as JSON")
     args = vars(parser.parse_args())
     resolution = args.pop("resolution")
+    width, pixel_size = args.pop("width"), args.pop("pixel_size")
+    projection = args["projection"]
+    if pixel_size is not None and (pixel_size < 1 or projection != LAMBERT_AZIMUTHAL):
+        parser.error("--pixel-size requires a positive number of metres and --projection lambert-azimuthal")
+    if width is not None and width < 1:
+        parser.error("--width must be positive")
     if resolution is not None and args["source"] is not None:
         parser.error("use either --resolution to select a WorldPop file or an explicit GeoTIFF path")
     if args["rivers"] is not None and args["source"] is None and resolution != "100m":
@@ -356,8 +370,7 @@ def main():
         if not (0 <= top < bottom and 0 <= left < right):
             parser.error("--slice-idx requires non-negative, increasing row and column indices")
     elif name:
-        name = next((key for key, title in SLICE_TITLES.items()
-                     if name == title.lower().replace(" ", "-")), name)
+        name = name.replace("–", "-")
         if name not in ("world", *WORLD_SLICES):
             try:
                 city = find_city(query)
@@ -371,22 +384,36 @@ def main():
             args["slice_title"] = city.label
             print(f"Matched {city.label} ({city.latitude:.3f}°, {city.longitude:.3f}°). "
                   f"Selecting about {CITY_HALF_SIZE_KM} km in each direction.", flush=True)
-    if args["projection"] == LAMBERT_AZIMUTHAL and "azimuthal" not in args:
-        parser.error("--projection lambert-azimuthal requires a city name in --slice")
     args["slice_name"] = name or "world"
-    if args["source"] is None:
-        try:
+    try:
+        if projection == LAMBERT_AZIMUTHAL:
+            if city is not None:
+                if pixel_size is not None:
+                    width, remainder = divmod(2 * CITY_HALF_SIZE_KM * 1000, pixel_size)
+                    if remainder:
+                        raise ValueError("--pixel-size must divide the city crop width of 100,000 metres")
+            else:
+                if window is None:
+                    if name not in WORLD_SLICES:
+                        raise ValueError("--projection lambert-azimuthal requires a named or custom crop")
+                    bounds = WORLD_SLICES[name]
+                else:
+                    grid = args["source"]
+                    if grid is None:
+                        grid = WorldPopMosaic(()) if resolution == "100m" else require_worldpop_source("1km", None)
+                    bounds = projected_source_bounds(grid, name, window, None, GEOGRAPHIC, None)
+                args["azimuthal"], width = LambertAzimuthal.for_crop(bounds, width=width, pixel_size=pixel_size)
+        if args["source"] is None:
             if resolution == "100m":
                 args["source"] = require_worldpop_mosaic(args["slice_name"], window, slice_bounds=args.get("slice_bounds"),
-                                                         projection=args["projection"], azimuthal=args.get("azimuthal"))
+                                                         projection=projection, azimuthal=args.get("azimuthal"))
             else:
                 args["source"] = require_worldpop_source("1km", city)
-        except ValueError as error:
-            parser.error(str(error))
-        except OSError as error:
-            parser.exit(1, f"{error}\n")
+    except ValueError as error:
+        parser.error(str(error))
+    except OSError as error:
+        parser.exit(1, f"{error}\n")
     tile_width = args["tile_width"]
-    width = args.pop("width")
     pop_target = args.pop("pop_target")
     report_path = args.pop("report")
     if args["output"] is None:
