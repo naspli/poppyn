@@ -21,7 +21,7 @@ from tifffile import imwrite
 
 from poppyn.cities import find_city
 from poppyn.output import catalogue_stage
-from poppyn.population import Bins, Level, WorldPopMosaic, levels_for_source, read_population
+from poppyn.population import Bins, Level, WorldPopMosaic, lambert_sample_count, levels_for_source, read_population
 from poppyn.prepare import generate
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
 from poppyn.redistribution import _hilbert_tiles, gather, round_marks, settle
@@ -73,6 +73,17 @@ class PopulationTests(TestCase):
         self.assertAlmostEqual(longitude, 5, places=6)
         self.assertAlmostEqual(latitude, 50, places=6)
 
+    def test_lambert_regional_frame_contains_the_crop_at_the_requested_cell_size(self):
+        projection, width = LambertAzimuthal.for_crop((-11, 49.5, 2.5, 61.2), pixel_size=500)
+        left, bottom, right, top = projection.bounds
+        self.assertEqual((projection.meridian, projection.latitude), (-4.25, 55.35))
+        self.assertEqual(width * 500, right - left)
+        self.assertEqual((top - bottom) % 500, 0)
+        self.assertGreater(top - bottom, right - left)
+        longitude, latitude = np.meshgrid(np.linspace(-11, 2.5, 33), np.linspace(49.5, 61.2, 73))
+        x, y = projection.project(longitude, authalic_q(latitude))
+        self.assertTrue(((left <= x) & (x <= right) & (bottom <= y) & (y <= top)).all())
+
     def test_lambert_city_crop_preserves_population_on_both_sides_of_dateline(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "population.tif"
@@ -83,10 +94,46 @@ class PopulationTests(TestCase):
             write_population_tiff(source, values, step=0.1, west=-180, north=1)
             population = read_population(source, [Level(16, 16, 1)], azimuthal=LambertAzimuthal(179.9, 0, 50_000))
         grid, land = population.grids[0]
-        self.assertEqual(population.population, 50)
-        self.assertEqual(grid[:, :8].sum(), 20)
-        self.assertEqual(grid[:, 8:].sum(), 30)
+        self.assertAlmostEqual(population.population, 50)
+        self.assertAlmostEqual(grid[:, :8].sum(), 20)
+        self.assertAlmostEqual(grid[:, 8:].sum(), 30)
         self.assertEqual(grid[~land].sum(), 0)
+
+    def test_lambert_sampling_uses_finer_spacing_as_output_pixels_get_smaller(self):
+        projection = LambertAzimuthal(0, 52, 50_000)
+        longitude_step = math.radians(1 / 1200)
+        latitude_edges = authalic_q(np.array([52, 52 - 1 / 1200]))
+        coarse, fine = Level(200, 200, 1), Level(1000, 1000, 1)
+        coarse_samples = lambert_sample_count(projection, latitude_edges, longitude_step, [coarse])
+        fine_samples = lambert_sample_count(projection, latitude_edges, longitude_step, [fine])
+        both_samples = lambert_sample_count(projection, latitude_edges, longitude_step, [coarse, fine])
+        self.assertEqual(coarse_samples, 4)
+        self.assertGreater(fine_samples, coarse_samples)
+        self.assertGreaterEqual(fine_samples * 100 / 16, 93)  # A 3-arc-second cell spans about 93 m north to south.
+        self.assertEqual(fine_samples % 2, 0)
+        self.assertEqual(both_samples, fine_samples)
+
+    def test_lambert_aggregation_handles_whole_cells_and_both_kinds_of_boundary(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "population.tif"
+            counts = np.full((16, 16), -9999, dtype=np.float32)
+            counts[6, :3] = (8.5, 10, 20)  # West of, centred on and east of x=0.
+            counts[0, 2] = 16  # A little over half the cell falls below the north edge.
+            counts[0, 15] = 1000  # Entirely east of the crop.
+            counts[12, 0] = 0  # A valid cell with no population.
+            write_population_tiff(source, counts, step=0.001, west=-0.0015, north=0.0095)
+            levels = [Level(2, 2, 1), Level(4, 4, 1)]
+            result = read_population(source, levels, azimuthal=LambertAzimuthal(0, 0, 1000))
+        coarse, _ = result.grids[0]
+        fine, covered = result.grids[1]
+        edge_count = fine[0, 2]
+        self.assertAlmostEqual(edge_count, 8.7, delta=2)  # Half a 4-sample row's share.
+        np.testing.assert_array_equal(coarse, [[13.5, 25 + edge_count], [0, 0]])
+        expected = np.zeros((4, 4))
+        expected[0, 2], expected[1, 1], expected[1, 2] = edge_count, 13.5, 25
+        np.testing.assert_array_equal(fine, expected)
+        self.assertEqual(result.population, 38.5 + edge_count)
+        self.assertTrue(covered[2, 1])
 
     def test_city_lookup_distinguishes_namesakes_and_accepts_spelling_variants(self):
         london = find_city("London")
@@ -436,6 +483,31 @@ class OutputTests(TestCase):
             image_path = root / "data/output/v4/raw_londn-england_29_1/poppyn-map.png"
             with Image.open(image_path) as image:
                 self.assertEqual(image.size, (29, 19))
+
+    def test_cli_custom_lambert_crop_uses_square_pixels_and_preserves_included_counts(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "population.tif"
+            report_path = root / "report.json"
+            counts = np.full((16, 16), -9999, dtype=np.float32)
+            counts[7, 7], counts[8, 8] = 21.75, 11.25
+            counts[0, 0] = 9  # Outside the projected frame.
+            write_population_tiff(source, counts, step=0.05, west=11.6, north=40.8)
+            script = Path(__file__).resolve().parents[1] / "run_all.py"
+            result = subprocess.run([sys.executable, "-B", str(script), str(source),
+                                     "--slice", "fixture", "--slice-idx", "2", "14", "4", "12",
+                                     "--projection", "lambert-azimuthal", "--raw", "--width", "11",
+                                     "--pop-target", "1", "--report", str(report_path)],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(report_path.read_text())
+            level, = report["levels"]
+            left, bottom, right, top = report["projectedBounds"]
+            self.assertEqual(level["width"], 11)
+            self.assertGreater(level["height"], level["width"])
+            self.assertAlmostEqual((right - left) / level["width"], (top - bottom) / level["height"])
+            self.assertAlmostEqual(report["sourcePopulation"], 33)
+            self.assertAlmostEqual(level["aggregatedPopulation"], 33)
 
     def test_cli_annotation_uses_its_own_output_directory(self):
         with TemporaryDirectory() as directory:

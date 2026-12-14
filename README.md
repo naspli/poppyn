@@ -73,7 +73,7 @@ This writes `data/output/v4/world_7680_62500_equal-earth_annotated/poppyn-map.pn
 
 Equal Earth divides each source row into two latitude bands and uses their mean projected width to approximate the curved cell edges. Each band retains its ground area, and the aggregate is checked against the population included in the projected frame at every resolution.
 
-Use `--projection lambert-azimuthal` with a city slice for a square Lambert Azimuthal Equal Area map. The city's longitude and latitude define the centre, with true north up there. The image runs from −50 km to +50 km on both projected axes, so `--width 120` produces a 120 × 120 image. The lake mask is applied before projection. A 16 × 16 grid of equal-area samples within each source cell approximates its overlap with the output pixels and crop. The report and tile manifest include the projection centre and the square bounds in metres. [Lambert Azimuthal Equal Area reference](https://proj.org/en/stable/operations/projections/laea.html)
+Use `--projection lambert-azimuthal` to centre a Lambert Azimuthal Equal Area map on a city, named region or custom `--slice-idx` crop. The projection centres on the city's coordinates or the midpoint of the geographic bounds. City maps span 100 km on each axis. Regional maps enclose the projected crop in a rectangle with square pixels at full resolution, and include any population inside that rectangle. Use `--width` to set its width in pixels or `--pixel-size` to set the cell size in metres. With `--pixel-size`, regional bounds snap outwards to the pixel grid, and a city pixel size must divide the 100 km width exactly. The lake mask is applied before projection. Poppyn assigns a source cell's full population directly when its projected footprint fits inside one pixel at every requested level. For cells near boundaries, a grid of equal-area samples approximates their overlap. Its spacing targets one-sixteenth of the smallest output pixel side, using an even number of samples per side and a minimum grid of 4 × 4. The report and tile manifest include the projection centre and projected bounds in metres. [Lambert Azimuthal Equal Area reference](https://proj.org/en/stable/operations/projections/laea.html)
 
 ### Optional tiling
 
@@ -89,13 +89,22 @@ The CPU then visits the settled pixels along a Hilbert curve and lights a pixel 
 
 ### Regional and city slices
 
-Use `--slice` with a preset such as `europe`, `eastasia`, `south-america` or `nile-delta`. Run `pixi run --locked generate --help` for the full list. Presets use WGS 84 bounds in `(west, south, east, north)` order. Poppyn snaps those bounds outwards to source cell edges within the input raster. Supply the desired map width for the region. [Slice definitions](poppyn/statics.py)
+Use `--slice` with a region such as `britain-and-ireland`, `japan` or `nile-valley`, or a continental area such as `east-asia`, `africa` or `north-america`. Run `pixi run --locked generate --help` for both lists. Presets use WGS 84 bounds in `(west, south, east, north)` order. Their rectangular crops can include neighbouring countries. Poppyn snaps the bounds outwards to source cell edges within the input raster. [Slice definitions](poppyn/statics.py)
+
+The 15 regions form a People As Pixels series with 500 m × 500 m Lambert Azimuthal Equal Area pixels and 2,500 people per bright pixel. The continental areas are overlapping crops for a future series with its own scale.
 
 ```sh
-pixi run --locked generate --slice eastasia --width 727 --pop-target 62500
+pixi run --locked generate --slice britain-and-ireland --resolution 100m \
+  --projection lambert-azimuthal --pixel-size 500 --pop-target 2500
 ```
 
-This produces a 727 × 406 map at `data/output/v4/eastasia_727_62500/poppyn-map.png`. Each bright pixel represents 62,500 people.
+This produces a 1,956 × 2,641 map at `data/output/v4/britain-and-ireland_1956_2500_lambert-azimuthal_100m/poppyn-map.png`.
+
+```sh
+pixi run --locked generate --slice east-asia --width 727 --pop-target 62500
+```
+
+This produces a 727-pixel-wide geographic map at `data/output/v4/east-asia_727_62500/poppyn-map.png`. Each bright pixel represents 62,500 people.
 
 Use `--slice London` to look up a city and select approximately 50 km in each direction from its centre. With `lambert-azimuthal`, the crop is square in projected metres. For the other projections, the initial geographic crop adjusts the east–west extent for the city's latitude, then snaps outwards to the source raster's cell edges and clips to its coverage.
 

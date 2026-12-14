@@ -1,34 +1,38 @@
 """Geographic bounds for named map regions."""
 
 # WGS 84 degrees in (west, south, east, north) order.
-WORLD_SLICES = {
-    # Existing presets retain their original WorldPop extent.
-    "europe": (-15.417917, 31.916250, 51.248750, 69.416250),
-    "us": (-125.834583, 13.416250, -67.501250, 55.082917),
-    "india": (65.415416, 3.832917, 94.582083, 37.166250),
-    "fareast": (94.582083, 17.582917, 144.582083, 46.749583),
-    "britain": (-13.334583, 46.499583, 3.332083, 63.166250),
-    "useastcoast": (-84.167916, 29.832917, -67.501250, 46.499583),
-    "japan": (129.165416, 29.832917, 145.832083, 46.499583),
-    "eastasia": (112.965416, 27.982917, 147.048749, 47.016250),
-    "africa": (-26, -36, 57, 38),
-    "australia": (112, -44, 154, -10),
-    "bangladesh-delta": (87, 20, 93, 27.5),
-    "brazil": (-74, -34, -34, 6),
-    "canada": (-142, 41, -52, 83.5),
-    "central-america-caribbean": (-118, 5, -58, 33),
-    "china": (73, 17, 135, 54),
-    "great-lakes": (-93, 40, -74, 50),
-    "iberia": (-10, 35, 5, 44.5),
-    "indonesia": (94, -12, 142, 8),
-    "java": (105, -9.5, 115, -5.5),
-    "kanto": (137.8, 34.4, 141, 37.1),
-    "mediterranean": (-7, 28, 38, 47),
-    "middle-east": (25, 10, 64, 43),
-    "new-zealand": (165, -48, 179.5, -33),
-    "nile-delta": (29, 28, 33, 32.5),
-    "scandinavia": (3, 54, 33, 72),
-    "south-america": (-82, -56, -34, 13.5),
-    "southeast-asia": (92, -12, 142, 28),
-    "us-west": (-126, 30, -100, 51),
+# People As Pixels regions for 500 m cells and 2,500 people per pixel.
+REGIONS = {
+    "britain-and-ireland": (-11, 49.5, 2.5, 61.2),
+    "central-mexico": (-105, 17, -95.5, 23.5),
+    "eastern-australia": (143.5, -39.5, 154, -26),
+    "great-lakes": (-93, 41, -75, 49.5),
+    "gulf-of-guinea": (-4.8, 3.5, 7.5, 10.5),
+    "japan": (129, 29.5, 146, 46.5),
+    "java-and-bali": (105, -9.5, 116, -5.5),
+    "lake-victoria": (29, -4.5, 39, 3),
+    "lower-ganges": (82.5, 20, 93, 28.7),
+    "mesopotamia": (39, 28.5, 50, 37.8),
+    "nile-valley": (28.5, 23.5, 34, 32.5),
+    "rhine-meuse": (3, 47, 9.5, 54),
+    "southeast-brazil": (-54, -27, -39, -14),
+    "upper-ganges": (74.5, 24.5, 82.5, 31.5),
+    "yangtze-delta": (116, 27.5, 123, 34.5),
 }
+
+# Overlapping crops for broad geographic coverage. Choose an export scale separately.
+CONTINENTAL_AREAS = {
+    "africa": (-26, -36, 58, 38),
+    "australia": (112, -44, 154, -10),
+    "east-asia": (73, 17, 150, 55),
+    "europe": (-33, 34, 66, 82),
+    "indian-subcontinent": (60, -1, 98, 38),
+    "north-america": (-180, 5, -48, 84),
+    "north-asia": (55, 48, 180, 79),
+    "south-america": (-83, -57, -34, 14),
+    "southeast-asia": (91, -12, 142, 29),
+    "southwest-pacific": (140, -49, 180, 8),
+    "west-and-central-asia": (25, 10, 88, 58),
+}
+
+WORLD_SLICES = REGIONS | CONTINENTAL_AREAS

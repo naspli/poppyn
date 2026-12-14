@@ -20,6 +20,7 @@ from .statics import WORLD_SLICES
 
 WORLDPOP_100M_SPACING = 1 / 1200
 WORLDPOP_100M_BOUNDS = (-180, -90, 180, 90)
+LAMBERT_SAMPLE_SPACING_FRACTION = 1 / 16
 
 
 @dataclass(frozen=True)
@@ -89,7 +90,8 @@ def levels_for_source(source, max_width, pop_target, *, tile_width=None, slice_n
         if azimuthal is not None:
             _, columns = lambert_source_window(page, bounds, azimuthal)
             source_width = sum(right - left for left, right, _ in columns)
-            ratio = 1
+            west, south, east, north = azimuthal.bounds
+            ratio = (north - south) / (east - west)
         else:
             window = source_window(page.shape, bounds, slice_name, slice_window, slice_bounds=slice_bounds)
             top, bottom, left, right = window
@@ -382,10 +384,34 @@ def lambert_source_window(page, bounds, azimuthal):
     _, south, _, north = azimuthal.geographic_bounds
     columns = list(longitude_windows(west, (east - west) / page.imagewidth, page.imagewidth, azimuthal))
     if not columns:
-        raise ValueError("city slice does not overlap the source raster")
-    top, bottom, _, _ = source_window(page.shape, bounds, "city", None,
+        raise ValueError("the crop does not overlap the source raster")
+    top, bottom, _, _ = source_window(page.shape, bounds, "projected crop", None,
                                       slice_bounds=(west, south, east, north))
     return (top, bottom, min(left for left, _, _ in columns), max(right for _, right, _ in columns)), columns
+
+
+def add_projected_counts(total, coverage, relative_x, relative_y, weights):
+    height, width = total.shape
+    output_y = np.minimum((relative_y * height).astype(np.intp), height - 1)
+    output_x = np.minimum((relative_x * width).astype(np.intp), width - 1)
+    # Accumulate only in the small part of the map touched by this source tile.
+    first_row, last_row = int(output_y.min()), int(output_y.max()) + 1
+    first_col, last_col = int(output_x.min()), int(output_x.max()) + 1
+    tile = total[first_row:last_row, first_col:last_col]
+    index = (output_y - first_row) * tile.shape[1] + output_x - first_col
+    tile += np.bincount(index, weights=weights, minlength=tile.size).reshape(tile.shape)
+    coverage[output_y, output_x] = True
+
+
+def lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, levels):
+    """Choose one sample grid for all source tiles and output levels in this crop."""
+    left, bottom, right, top = azimuthal.bounds
+    finest_cell_size = min((right - left) / max(level.width for level in levels),
+                           (top - bottom) / max(level.height for level in levels))
+    sample_spacing = finest_cell_size * LAMBERT_SAMPLE_SPACING_FRACTION
+    source_cell_size = azimuthal.source_cell_spacing(latitude_edges_q, longitude_step)
+    # Keep the grid even so a boundary through a source cell's centre splits it symmetrically.
+    return max(4, 2 * math.ceil(source_cell_size / (2 * sample_spacing)))
 
 
 def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_mask):
@@ -393,11 +419,16 @@ def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_ma
     west, south, east, north = bounds
     dx = (east - west) / page.imagewidth
     dy = (north - south) / page.imagelength
+    first_row, last_row = window[:2]
+    latitude_edges_q = authalic_q(north - np.arange(first_row, last_row + 1) * dy)
+    longitude_step = math.radians(dx)
     left, bottom, right, top = azimuthal.bounds
+    extent_x, extent_y = right - left, top - bottom
     counts = [np.zeros((level.height, level.width), dtype=np.float64) for level in levels]
     land = [np.zeros(grid.shape, dtype=bool) for grid in counts]
     retained_total = lake_removed = river_removed = 0.0
-    samples = 16
+    samples = lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, levels)
+    print(f"Sampling source cells near pixel or crop edges on a {samples} × {samples} grid.", flush=True)
     centres = (np.arange(samples) + 0.5) / samples
 
     for values, valid, in_lake, in_river, row, col, shift in population_chunks(
@@ -408,12 +439,37 @@ def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_ma
                 accounted = accounted | removed
         ys, xs = np.nonzero(accounted)
         is_land = valid[ys, xs]
+        weight = values[ys, xs].astype(np.float64)
+        latitude_indices = row + ys - first_row
+        upper_q = latitude_edges_q[latitude_indices]
+        lower_q = latitude_edges_q[latitude_indices + 1]
+        longitude = west + shift + (col + xs + 0.5) * dx
+        x, y = azimuthal.project(longitude, (upper_q + lower_q) / 2)
+        radius = azimuthal.cell_radius(x, y, upper_q, lower_q, longitude_step)
+        relative_x, relative_y = (x - left) / extent_x, (top - y) / extent_y
+        whole = is_land & (x >= left) & (x < right) & (y > bottom) & (y <= top)
+        for level in levels:
+            column = relative_x * level.width
+            row_index = relative_y * level.height
+            whole &= np.abs(column - np.rint(column)) > radius * level.width / extent_x
+            whole &= np.abs(row_index - np.rint(row_index)) > radius * level.height / extent_y
+        if whole.any():
+            whole_weights = weight[whole]
+            retained_total += whole_weights.sum()
+            for total, coverage in zip(counts, land):
+                add_projected_counts(total, coverage, relative_x[whole], relative_y[whole], whole_weights)
+
+        outside = (x + radius < left) | (x - radius > right) | (y + radius < bottom) | (y - radius > top)
+        sample = ~(whole | outside)
+        if not sample.any():
+            continue
+        ys, xs = ys[sample], xs[sample]
+        is_land = is_land[sample]
         lake_cells = None if in_lake is None else in_lake[ys, xs, None]
         river_cells = None if in_river is None else in_river[ys, xs, None]
-        weight = values[ys, xs].astype(np.float64) / samples**2
+        weight = weight[sample] / samples**2
         longitude = west + shift + (col + xs[:, None] + centres) * dx
-        upper_q = authalic_q(north - (row + ys) * dy)
-        lower_q = authalic_q(north - (row + ys + 1) * dy)
+        upper_q, lower_q = upper_q[sample], lower_q[sample]
         # Regular samples in longitude and authalic q represent equal ground areas within each source cell.
         for offset in centres:
             x, y = azimuthal.project(longitude, (upper_q + offset * (lower_q - upper_q))[:, None])
@@ -425,16 +481,13 @@ def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_ma
             if river_cells is not None:
                 river_removed += weight @ (inside & river_cells).sum(axis=1)
             sample_rows, sample_columns = np.nonzero(retained)
-            relative_x = (x[sample_rows, sample_columns] - left) / (right - left)
-            relative_y = (top - y[sample_rows, sample_columns]) / (top - bottom)
+            if not sample_rows.size:
+                continue
+            relative_x = (x[sample_rows, sample_columns] - left) / extent_x
+            relative_y = (top - y[sample_rows, sample_columns]) / extent_y
             sample_weights = weight[sample_rows]
             for total, coverage in zip(counts, land):
-                height, width = total.shape
-                output_y = np.minimum((relative_y * height).astype(np.intp), height - 1)
-                output_x = np.minimum((relative_x * width).astype(np.intp), width - 1)
-                index = output_y * width + output_x
-                total += np.bincount(index, weights=sample_weights, minlength=total.size).reshape(total.shape)
-                coverage.ravel()[index] = True
+                add_projected_counts(total, coverage, relative_x, relative_y, sample_weights)
 
     grids = list(zip(counts, land))
     check_population_totals(grids, retained_total)
