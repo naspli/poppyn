@@ -22,12 +22,6 @@ class Basemap:
         self.lakes = read_polygons(lakes.LAKES_PATH)
         self.rivers = river_polygons
 
-    def land_mask(self, width, height):
-        land, rivers = self.masks(width, height)
-        if rivers is not None:
-            land &= ~rivers
-        return land
-
     def masks(self, width, height):
         """Return the land and optional river masks on the output grid."""
         if self.azimuthal is not None:

@@ -409,20 +409,6 @@ class OutputTests(TestCase):
             self.assertEqual(words[-2:], [f"{rivers}.part.gz", str(rivers)])
             self.assertEqual(list(root.iterdir()), [source])
 
-    def test_missing_natural_earth_files_can_be_restored_together(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            land_path = root / "ne_10m_land.geojson.gz"
-            lake_path = root / "ne_10m_lakes.geojson.gz"
-            with patch("poppyn.basemap.LAND_PATH", land_path), patch("poppyn.lakes.LAKES_PATH", lake_path):
-                with self.assertRaises(FileNotFoundError) as error:
-                    generate(root / "population.tif", root / "output", Level(8, 8, 1), raw=True)
-            command = shlex.split(str(error.exception).splitlines()[-1])
-            self.assertEqual(command[0], "git")
-            self.assertIn("restore", command)
-            self.assertEqual(command[-2:], [str(land_path), str(lake_path)])
-            self.assertEqual(list(root.iterdir()), [])
-
     def test_cli_100m_lambert_azimuthal_exports_the_square_city_crop(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

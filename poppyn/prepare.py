@@ -24,7 +24,7 @@ from .projection import (
 from .redistribution import round_marks, settle
 from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map
 from .sources import (
-    DEFAULT_SOURCE, require_natural_earth, require_river_source, require_worldpop_mosaic,
+    DEFAULT_SOURCE, require_river_source, require_worldpop_mosaic,
     require_worldpop_source, source_credit,
 )
 from .statics import CONTINENTAL_AREAS, REGIONS, WORLD_SLICES
@@ -145,7 +145,6 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
 def generate(source, output, level, *, slice_name="world",
              slice_bounds=None, slice_title=None, projection=GEOGRAPHIC, azimuthal=None, annotated=False, raw=False,
              colour_nodata=False, rivers=None, cache_dir=None, force_rerun=False, report_path=None, **solver_options):
-    require_natural_earth(basemap.LAND_PATH, lakes.LAKES_PATH)
     if rivers is not None:
         require_river_source(rivers, source, slice_name, slice_bounds=slice_bounds,
                              projection=projection, azimuthal=azimuthal)
@@ -297,7 +296,7 @@ def main():
     parser.add_argument("--resolution", choices=("1km", "100m"),
                         help="WorldPop source resolution (default: 1km; 100m combines country files as needed)")
     grid_size = parser.add_mutually_exclusive_group(required=True)
-    grid_size.add_argument("--width", "--max-width", type=int, help="width of the map in pixels")
+    grid_size.add_argument("--width", type=int, help="width of the map in pixels")
     grid_size.add_argument("--pixel-size", type=int, metavar="METRES",
                            help="side length of a Lambert Azimuthal pixel at full resolution, in metres")
     parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH, LAMBERT_AZIMUTHAL),
@@ -367,7 +366,7 @@ def main():
                 args["source"] = require_worldpop_mosaic(args["slice_name"], slice_bounds=args.get("slice_bounds"),
                                                          projection=projection, azimuthal=args.get("azimuthal"))
             else:
-                args["source"] = require_worldpop_source("1km", city)
+                args["source"] = require_worldpop_source()
     except ValueError as error:
         parser.error(str(error))
     except OSError as error:

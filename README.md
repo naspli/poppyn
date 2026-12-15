@@ -49,8 +49,6 @@ Downsampling shares each remaining WorldPop cell's population among the output c
 
 Inland pixels with no valid WorldPop coverage use the empty-land colour by default. Add `--colour-nodata` to shade those pixels in a colour between land and sea on binary maps and heatmaps. Natural Earth land and lake outlines identify the water background. A pixel with a valid zero population is eligible and uses the empty-land colour when unlit. Valid WorldPop coverage after water masking determines population eligibility in both colour schemes. [Natural Earth land outlines](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_10m_land.geojson)
 
-If a required bundled Natural Earth file is missing, Poppyn prints a `git restore` command that restores it from the local checkout.
-
 ### Optional projection
 
 Add `--projection equal-area` to use the cylindrical equal-area projection EPSG:6933. Poppyn selects the source window and applies the lake mask, then aggregates directly onto the projected grid before redistribution. The map height follows the projected aspect ratio, and each pixel covers the same ground area. The projection compresses north–south distances towards the poles. [Projection reference](https://nsidc.org/data/user-resources/help-center/guide-ease-grids)

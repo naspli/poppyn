@@ -4,7 +4,6 @@ from std.collections.string import atol
 from std.math import ceildiv, isfinite, round
 from std.os import SEEK_END
 from std.sys import argv
-from std.time import perf_counter_ns
 
 
 comptime capacity = UInt64(1) << 32
@@ -175,7 +174,6 @@ def main() raises:
         block_dim=conversion_block_size,
     )
     context.synchronize()
-    var start = perf_counter_ns()
     # The context runs commands in stream order. Each pass reads the last pass's
     # completed buffer and owns every write to its other buffer.
     for _ in range(passes):
@@ -190,7 +188,6 @@ def main() raises:
         )
         swap(old, result)
     context.synchronize()
-    var elapsed = Float64(perf_counter_ns() - start) / 1e6
 
     context.enqueue_function[unpack_grid](
         old.unsafe_ptr().as_imm().as_unsafe_any_origin(),
@@ -202,4 +199,3 @@ def main() raises:
     context.enqueue_copy(dst_buf=host, src_buf=transport)
     context.synchronize()
     write_grid(args[4], host)
-    print("GPU passes:", passes, "Elapsed ms:", elapsed)
