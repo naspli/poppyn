@@ -24,7 +24,7 @@ from .projection import (
 from .redistribution import round_marks, settle
 from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map
 from .sources import (
-    DEFAULT_SOURCE, projected_source_bounds, require_natural_earth, require_river_source, require_worldpop_mosaic,
+    DEFAULT_SOURCE, require_natural_earth, require_river_source, require_worldpop_mosaic,
     require_worldpop_source, source_credit,
 )
 from .statics import CONTINENTAL_AREAS, REGIONS, WORLD_SLICES
@@ -142,18 +142,16 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
     return marks, audit
 
 
-def generate(source, output, level, *, slice_name="world", slice_window=None,
+def generate(source, output, level, *, slice_name="world",
              slice_bounds=None, slice_title=None, projection=GEOGRAPHIC, azimuthal=None, annotated=False, raw=False,
              colour_nodata=False, rivers=None, cache_dir=None, force_rerun=False, report_path=None, **solver_options):
-    if (slice_window is not None or slice_bounds is not None) and (not slice_name or slice_name == "world"):
-        raise ValueError("custom slices require a name")
     require_natural_earth(basemap.LAND_PATH, lakes.LAKES_PATH)
     if rivers is not None:
-        require_river_source(rivers, source, slice_name, slice_window, slice_bounds=slice_bounds,
+        require_river_source(rivers, source, slice_name, slice_bounds=slice_bounds,
                              projection=projection, azimuthal=azimuthal)
     output = output.parent.resolve() / output.name
     with staged_output(output) as staged:
-        report = render_catalogue(staged, source, level, slice_name, slice_window, projection,
+        report = render_catalogue(staged, source, level, slice_name, projection,
                                   annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options,
                                   slice_bounds=slice_bounds, slice_title=slice_title, azimuthal=azimuthal,
                                   colour_nodata=colour_nodata, rivers=rivers)
@@ -162,7 +160,7 @@ def generate(source, output, level, *, slice_name="world", slice_window=None,
     return report
 
 
-def render_catalogue(staged, source, level, slice_name, slice_window, projection,
+def render_catalogue(staged, source, level, slice_name, projection,
                      annotated, raw, cache, solver_options, *, slice_bounds=None, slice_title=None, azimuthal=None,
                      colour_nodata=False, rivers=None):
     start = monotonic()
@@ -180,7 +178,7 @@ def render_catalogue(staged, source, level, slice_name, slice_window, projection
         source_key = ([(path.name, file_digest(path)) for path in source_files] if isinstance(source, WorldPopMosaic)
                       else file_digest(source))
         population_key = cache_key(
-            source_key, slice_window, region_bounds, projection,
+            source_key, region_bounds, projection,
             None if azimuthal is None else azimuthal.metadata(),
             level.metadata(), np.__version__, version("tifffile"), version("imagecodecs"),
             file_digest(code / "population.py"), file_digest(code / "projection.py"),
@@ -194,14 +192,14 @@ def render_catalogue(staged, source, level, slice_name, slice_window, projection
             binary_key = cache_key(population_key, options, file_digest(Path(gpu)) if gpu else "numpy",
                                    file_digest(code / "redistribution.py"))
     population = population_for_run(source, level, cache, population_key, slice_name=slice_name,
-                                    slice_window=slice_window, slice_bounds=slice_bounds, projection=projection,
+                                    slice_bounds=slice_bounds, projection=projection,
                                     azimuthal=azimuthal, river_polygons=river_polygons)
     west, _, east, _ = population.bounds
     earth = EqualEarth(population.bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None
     wrap_x = earth is None and azimuthal is None and math.isclose(east - west, 360, abs_tol=0.0001)
     report = {
         "slice": slice_name,
-        "sourceWindow": None if slice_window is None and slice_name == "world" else population.window,
+        "sourceWindow": None if slice_name == "world" else population.window,
         "sourcePopulation": population.population,
         "lakePopulationRemovedPeople": population.lake_removed,
         "aggregationSeconds": monotonic() - start,
@@ -293,11 +291,9 @@ def main():
                         help="path to the compiled Mojo executable (default: %(default)s)")
     engine.add_argument("--cpu", action="store_true", help="use NumPy instead of the GPU")
     parser.add_argument("--slice", dest="slice_name",
-                        help=("world, a city, a name for --slice-idx, "
+                        help=("world, a city, "
                               f"a region ({', '.join(REGIONS)}), "
                               f"or a continental area ({', '.join(CONTINENTAL_AREAS)})"))
-    parser.add_argument("--slice-idx", dest="slice_window", type=int, nargs=4,
-                        metavar=("TOP", "BOTTOM", "LEFT", "RIGHT"), help="custom half-open source window")
     parser.add_argument("--resolution", choices=("1km", "100m"),
                         help="WorldPop source resolution (default: 1km; 100m combines country files as needed)")
     grid_size = parser.add_mutually_exclusive_group(required=True)
@@ -337,17 +333,8 @@ def main():
         args["gpu"] = None
     query = (args["slice_name"] or "").strip()
     name = re.sub(r"\s+", "-", query.lower())
-    window = args["slice_window"]
     city = None
-    if window is not None:
-        if not re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) or len(name) > 64:
-            parser.error("--slice-idx requires a --slice name of up to 64 letters, digits, spaces, hyphens or underscores")
-        if name in ("world", *WORLD_SLICES):
-            parser.error(f"use a distinct name for the custom slice (\"{name}\" is reserved)")
-        top, bottom, left, right = window
-        if not (0 <= top < bottom and 0 <= left < right):
-            parser.error("--slice-idx requires non-negative, increasing row and column indices")
-    elif name:
+    if name:
         name = name.replace("–", "-")
         if name not in ("world", *WORLD_SLICES):
             try:
@@ -371,19 +358,13 @@ def main():
                     if remainder:
                         raise ValueError("--pixel-size must divide the city crop width of 100,000 metres")
             else:
-                if window is None:
-                    if name not in WORLD_SLICES:
-                        raise ValueError("--projection lambert-azimuthal requires a named or custom crop")
-                    bounds = WORLD_SLICES[name]
-                else:
-                    grid = args["source"]
-                    if grid is None:
-                        grid = WorldPopMosaic(()) if resolution == "100m" else require_worldpop_source("1km", None)
-                    bounds = projected_source_bounds(grid, name, window, None, GEOGRAPHIC, None)
-                args["azimuthal"], width = LambertAzimuthal.for_crop(bounds, width=width, pixel_size=pixel_size)
+                if name not in WORLD_SLICES:
+                    raise ValueError("--projection lambert-azimuthal requires a named crop")
+                args["azimuthal"], width = LambertAzimuthal.for_crop(WORLD_SLICES[name], width=width,
+                                                                     pixel_size=pixel_size)
         if args["source"] is None:
             if resolution == "100m":
-                args["source"] = require_worldpop_mosaic(args["slice_name"], window, slice_bounds=args.get("slice_bounds"),
+                args["source"] = require_worldpop_mosaic(args["slice_name"], slice_bounds=args.get("slice_bounds"),
                                                          projection=projection, azimuthal=args.get("azimuthal"))
             else:
                 args["source"] = require_worldpop_source("1km", city)
@@ -418,7 +399,7 @@ def main():
             raise ValueError(f"GPU executable is missing or not executable at {gpu}. "
                              "Run 'pixi run --locked build-gpu' to build the default, or use --cpu.")
         args["level"] = level_for_source(args["source"], width, pop_target, slice_name=args["slice_name"],
-                                         slice_window=window, slice_bounds=args.get("slice_bounds"),
+                                         slice_bounds=args.get("slice_bounds"),
                                          projection=args["projection"], azimuthal=args.get("azimuthal"))
         generate(**args, cache_dir=Path("data/cache/v3"), report_path=report_path)
     except (ValueError, OSError, CalledProcessError) as error:

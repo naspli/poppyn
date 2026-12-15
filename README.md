@@ -25,8 +25,6 @@ Download `global_pop_2025_CN_1km_R2025A_v1.tif` to `data/raw/`. Poppyn aggregate
 
 Cite Bondarenko et al. (2025), WorldPop, University of Southampton, *Global2 global population counts at 30 arc seconds, R2025A v1*, 2025 estimate. Annotated maps include the dataset DOI `10.5258/SOTON/WP00845`. [Dataset citation](https://hub.worldpop.org/doi/10.5258/SOTON/WP00845) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
-To use the legacy 2020 source, pass `data/raw/ppp_2020_1km_Aggregated.tif` explicitly. Tifffile can log a `GDAL_NODATA` warning for that raster. Poppyn reads the tag directly at the raster’s precision. [Legacy dataset](https://hub.worldpop.org/geodata/summary?id=24777)
-
 On macOS, GPU builds require Xcode’s Metal Toolchain. Install it with `xcodebuild -downloadComponent metalToolchain`. On Linux, follow Modular’s driver requirements for your GPU. [Apple’s installation guide](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) · [Modular’s GPU requirements](https://max.modular.com/gpu/hardware-compatibility/)
 
 Build the Mojo executable and check it against the CPU reference.
@@ -61,7 +59,7 @@ Add `--projection equal-area` to use the cylindrical equal-area projection EPSG:
 pixi run --locked generate --width 7680 --pop-target 62500 --projection equal-area --annotated
 ```
 
-This writes `data/output/v4/world_7680_62500_equal-area_annotated/poppyn-map.png`. The projection works with named and custom slices, raw heatmaps. Reports record the `crs` and `projectedBounds` in metres. `--projection geographic` is the default.
+This writes `data/output/v4/world_7680_62500_equal-area_annotated/poppyn-map.png`. The projection works with named slices and raw heatmaps. Reports record the `crs` and `projectedBounds` in metres. `--projection geographic` is the default.
 
 Use `--projection equal-earth` for the curved Equal Earth outline. The world map extends to both poles, and the area beyond its outline has a separate background shade. Redistribution stops at the curved world seam. [Equal Earth reference](https://proj.org/en/stable/operations/projections/eqearth.html)
 
@@ -69,11 +67,11 @@ Use `--projection equal-earth` for the curved Equal Earth outline. The world map
 pixi run --locked generate --width 7680 --pop-target 62500 --projection equal-earth --annotated
 ```
 
-This writes `data/output/v4/world_7680_62500_equal-earth_annotated/poppyn-map.png`. For a named or custom slice, Equal Earth uses the slice’s midpoint longitude as its central meridian. The output uses the smallest projected rectangle enclosing the slice. Population in the extra area, including across the antimeridian where applicable, enters the run. The report records the central meridian and projected extent. The report's `sourceWindow` gives the slice's source pixel indices before projection.
+This writes `data/output/v4/world_7680_62500_equal-earth_annotated/poppyn-map.png`. For a named slice, Equal Earth uses the slice’s midpoint longitude as its central meridian. The output uses the smallest projected rectangle enclosing the slice. Population in the extra area, including across the antimeridian where applicable, enters the run. The report records the central meridian and projected extent. The report's `sourceWindow` gives the slice's source pixel indices before projection.
 
 Equal Earth divides each source row into two latitude bands and uses their mean projected width to approximate the curved cell edges. Each band retains its ground area, and the aggregate is checked against the population included in the projected frame.
 
-Use `--projection lambert-azimuthal` to centre a Lambert Azimuthal Equal Area map on a city, named region or custom `--slice-idx` crop. The projection centres on the city's coordinates or the midpoint of the geographic bounds. City maps span 100 km on each axis. Regional maps enclose the projected crop in a rectangle with square pixels at full resolution, and include any population inside that rectangle. Use `--width` to set its width in pixels or `--pixel-size` to set the cell size in metres. With `--pixel-size`, regional bounds snap outwards to the pixel grid, and a city pixel size must divide the 100 km width exactly. The lake mask is applied before projection. Poppyn assigns a source cell's full population directly when its projected footprint fits inside one pixel. For cells near boundaries, a grid of equal-area samples approximates their overlap. Its spacing targets one-sixteenth of the smallest output pixel side, using an even number of samples per side and a minimum grid of 4 × 4. The report includes the projection centre and projected bounds in metres. [Lambert Azimuthal Equal Area reference](https://proj.org/en/stable/operations/projections/laea.html)
+Use `--projection lambert-azimuthal` to centre a Lambert Azimuthal Equal Area map on a city or named region. The projection centres on the city's coordinates or the midpoint of the geographic bounds. City maps span 100 km on each axis. Regional maps enclose the projected crop in a rectangle with square pixels at full resolution, and include any population inside that rectangle. Use `--width` to set its width in pixels or `--pixel-size` to set the cell size in metres. With `--pixel-size`, regional bounds snap outwards to the pixel grid, and a city pixel size must divide the 100 km width exactly. The lake mask is applied before projection. Poppyn assigns a source cell's full population directly when its projected footprint fits inside one pixel. For cells near boundaries, a grid of equal-area samples approximates their overlap. Its spacing targets one-sixteenth of the smallest output pixel side, using an even number of samples per side and a minimum grid of 4 × 4. The report includes the projection centre and projected bounds in metres. [Lambert Azimuthal Equal Area reference](https://proj.org/en/stable/operations/projections/laea.html)
 
 Pass an output directory after an explicit GeoTIFF to choose another destination, and use `--report PATH` to save a population audit with the source filenames. For a quick CPU run, use `--cpu --width 480 --pop-target 16000000`.
 
@@ -114,7 +112,7 @@ Place names and coordinates © GeoNames, licensed under CC BY 4.0. The bundled c
 
 ### 100 m WorldPop coverage
 
-Use `--resolution 100m` for a city, named region or custom source window. Poppyn finds the 2025 WorldPop country files needed for the crop and prints a `curl` command for each missing file. Run those commands manually and rerun the same Poppyn command with the cached files. `--slice world` requires all country files in the catalogue. An existing GeoTIFF can also be passed as the first positional argument. [WorldPop 100 m dataset](https://hub.worldpop.org/doi/10.5258/SOTON/WP00839) · [2025 WorldPop file directory](https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/2025/)
+Use `--resolution 100m` for a city or named region. Poppyn finds the 2025 WorldPop country files needed for the crop and prints a `curl` command for each missing file. Run those commands manually and rerun the same Poppyn command with the cached files. `--slice world` requires all country files in the catalogue. An existing GeoTIFF can also be passed as the first positional argument. [WorldPop 100 m dataset](https://hub.worldpop.org/doi/10.5258/SOTON/WP00839) · [2025 WorldPop file directory](https://data.worldpop.org/GIS/Population/Global_2015_2030/R2025A/2025/)
 
 For example, the Buenos Aires crop uses `data/raw/arg_pop_2025_CN_100m_R2025A_v1.tif` and `data/raw/ury_pop_2025_CN_100m_R2025A_v1.tif` because it reaches Colonia del Sacramento across the Río de la Plata.
 
@@ -151,15 +149,6 @@ pixi run --locked generate --slice London --resolution 100m --projection lambert
 Poppyn adds the polygons to the Natural Earth water background and excludes source cells whose centres fall inside the river before projection. Rivers use the mapped banks directly so narrow channels can register. Lakes keep their two-cell shoreline band. At output scale a pixel can still receive population if it overlaps valid bank cells. On binary maps, unlit pixels centred in the river use the water colour and bright pixels remain visible. Raw heatmaps show the retained population estimates in those mixed pixels. The report records estimates removed by rivers as `riverPopulationRemovedPeople`, excluding any estimates already accounted for by the lake mask.
 
 River outlines © OpenStreetMap contributors, available under the ODbL. Poppyn adds credit to annotated maps and PNG metadata. Include visible attribution alongside any unannotated maps you publish. [OpenStreetMap copyright and licence](https://www.openstreetmap.org/copyright)
-
-### Custom source windows
-
-For a custom slice, provide both a distinct `--slice` name and `--slice-idx TOP BOTTOM LEFT RIGHT`. The indices are zero-based and the bottom and right limits are exclusive. With `--resolution 100m`, indices use the global 3-arc-second grid of 216,000 rows and 432,000 columns, starting at 180° W and 90° N. With a single GeoTIFF, indices refer to that file. Names are lowercased and spaces become hyphens in the run directory.
-
-```sh
-pixi run --locked generate --slice "Tokyo Region" --slice-idx 4500 6500 37100 39100 \
-  --width 356 --pop-target 62500 --annotated
-```
 
 ### Raw heatmaps and reruns
 

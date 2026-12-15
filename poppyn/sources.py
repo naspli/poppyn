@@ -60,10 +60,10 @@ def require_worldpop_files(resolution, sources):
         )
 
 
-def require_worldpop_mosaic(slice_name, slice_window, *, slice_bounds, projection, azimuthal):
+def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
     with COUNTRY_CODES.open(encoding="utf-8") as data:
         available = set(json.load(data).values())
-    if slice_name == "world" and slice_window is None:
+    if slice_name == "world":
         codes = available
     else:
         if not COUNTRY_BOUNDARIES.is_file():
@@ -76,7 +76,7 @@ def require_worldpop_mosaic(slice_name, slice_window, *, slice_bounds, projectio
                 f" && mv {partial} {COUNTRY_BOUNDARIES}"
             )
         grid = WorldPopMosaic(())
-        bounds = projected_source_bounds(grid, slice_name, slice_window, slice_bounds, projection, azimuthal)
+        bounds = projected_source_bounds(grid, slice_name, slice_bounds, projection, azimuthal)
         codes = countries_in_region(COUNTRY_BOUNDARIES, bounds, available, azimuthal=azimuthal)
     if not codes:
         raise ValueError("no WorldPop 100 m country files cover the selected region")
@@ -96,12 +96,12 @@ def require_natural_earth(*paths):
         )
 
 
-def projected_source_bounds(source, slice_name, slice_window, slice_bounds, projection, azimuthal):
+def projected_source_bounds(source, slice_name, slice_bounds, projection, azimuthal):
     if azimuthal is not None:
         return azimuthal.geographic_bounds
     with open_population_grid(source) as page:
         bounds = raster_bounds(page)
-        window = source_window(page.shape, bounds, slice_name, slice_window, slice_bounds=slice_bounds)
+        window = source_window(page.shape, bounds, slice_name, slice_bounds=slice_bounds)
         west, south, east, north = window_bounds(page, bounds, window)
     if projection == EQUAL_EARTH:
         earth = EqualEarth((west, south, east, north), world=slice_name == "world")
@@ -110,10 +110,10 @@ def projected_source_bounds(source, slice_name, slice_window, slice_bounds, proj
     return west, south, east, north
 
 
-def require_river_source(path, source, slice_name, slice_window, *, slice_bounds, projection, azimuthal):
+def require_river_source(path, source, slice_name, *, slice_bounds, projection, azimuthal):
     if path.exists():
         return
-    west, south, east, north = projected_source_bounds(source, slice_name, slice_window, slice_bounds, projection, azimuthal)
+    west, south, east, north = projected_source_bounds(source, slice_name, slice_bounds, projection, azimuthal)
     # Include source cells touching the edges, and split a crop that crosses the antimeridian.
     south, north = max(-90, south - 0.001), min(90, north + 0.001)
     ranges = longitude_ranges(west - 0.001, east + 0.001)
@@ -146,6 +146,4 @@ def source_credit(source):
         return "Population estimates from WorldPop Global2 (2025), 100 m · DOI 10.5258/SOTON/WP00839 · CC BY 4.0"
     if source.name == DEFAULT_SOURCE.name:
         return "Population estimates from WorldPop Global2 (2025), R2025A v1 · DOI 10.5258/SOTON/WP00845 · CC BY 4.0"
-    if source.name == "ppp_2020_1km_Aggregated.tif":
-        return "Population estimates from WorldPop 2020 DOI 10.5258/SOTON/WP00647 · CC BY 4.0"
     return None
