@@ -45,8 +45,7 @@ def resolve_crop(query, projection, *, width, pixel_size):
         return Crop(name, title, projection, bounds, frame), width
 
     city = find_city(query)
-    print(f"Matched {city.label} ({city.latitude:.3f}°, {city.longitude:.3f}°). "
-          f"Selecting about {CITY_HALF_SIZE_KM} km in each direction.", flush=True)
+    print(f"Matched {city.label} ({city.latitude:.3f}°, {city.longitude:.3f}°).", flush=True)
     frame = None
     if projection == LAMBERT_AZIMUTHAL:
         frame = LambertAzimuthal(city.longitude, city.latitude, CITY_HALF_SIZE_KM * 1000)
