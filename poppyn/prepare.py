@@ -15,7 +15,7 @@ import numpy as np
 from . import basemap, lakes
 from .cache import ArrayCache, cache_key, file_digest
 from .cities import CITY_HALF_SIZE_KM, find_city, normalise
-from .output import catalogue_stage, publish_catalogue, write_json
+from .output import staged_output, write_json
 from .population import Population, WorldPopMosaic, levels_for_source, read_population
 from .projection import (
     EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
@@ -153,17 +153,14 @@ def generate(source, output, levels, *, tile_width=None, slice_name="world", sli
         require_river_source(rivers, source, slice_name, slice_window, slice_bounds=slice_bounds,
                              projection=projection, azimuthal=azimuthal)
     output = output.parent.resolve() / output.name
-    if report_path is not None:
-        report_path = report_path.parent.resolve() / report_path.name
-        if report_path == output:
-            raise ValueError("report path must differ from the catalogue directory")
-    with catalogue_stage(output, report_path, raw=raw) as staged:
+    with staged_output(output) as staged:
         report = render_catalogue(staged, source, levels, tile_width, slice_name, slice_window,
                                   projection, annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options,
                                   slice_bounds=slice_bounds, slice_title=slice_title, azimuthal=azimuthal,
                                   colour_nodata=colour_nodata, rivers=rivers)
-        publish_catalogue(staged, output, report, report_path)
-        return report
+    if report_path is not None:
+        write_json(report_path, report)
+    return report
 
 
 def render_catalogue(staged, source, levels, tile_width, slice_name, slice_window, projection,
