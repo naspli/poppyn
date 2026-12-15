@@ -1,7 +1,6 @@
-"""Render pixel-exact maps, tiles and optional captions."""
+"""Render pixel-exact maps and optional captions."""
 
 import math
-from textwrap import wrap
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
@@ -55,27 +54,6 @@ def _png_bits(image):
     if colours <= 4:
         return 2
     return 4 if colours <= 16 else 8
-
-
-def write_tiles(directory, image, *, tile_width, bits=None, attribution=None):
-    if bits is None:
-        bits = _png_bits(image)
-    directory.mkdir(parents=True)
-    metadata = PngImagePlugin.PngInfo()
-    if attribution:
-        metadata.add_text("Attribution", attribution)
-    tiles = 0
-    byte_count = 0
-    for x, left in enumerate(range(0, image.width, tile_width)):
-        column = directory / str(x)
-        column.mkdir()
-        for y, top in enumerate(range(0, image.height, tile_width)):
-            tile = image.crop((left, top, min(left + tile_width, image.width), min(top + tile_width, image.height)))
-            path = column / f"{y}.png"
-            tile.save(path, bits=bits, pnginfo=metadata)
-            tiles += 1
-            byte_count += path.stat().st_size
-    return tiles, byte_count
 
 
 def caption_font(size, bold=False):
@@ -144,7 +122,7 @@ def annotate(image, title, subtitle, details, bounds, *, projected_bounds=None,
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
-def write_map(path, image, *, raw, attribution=None):
+def write_map(path, image, *, attribution=None):
     metadata = PngImagePlugin.PngInfo()
     if attribution:
         metadata.add_text("Attribution", attribution)
