@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 from subprocess import CalledProcessError
 from time import monotonic
 
@@ -14,20 +13,18 @@ import numpy as np
 
 from . import basemap, lakes
 from .cache import ArrayCache, cache_key, file_digest
-from .cities import CITY_HALF_SIZE_KM, find_city, normalise
+from .cities import normalise
+from .crop import resolve_crop
 from .output import staged_output, write_json
-from .population import Population, Source, level_for_source, read_population
-from .projection import (
-    EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
-    EqualEarth, LambertAzimuthal, equal_area_bounds,
-)
+from .population import WORLDPOP_100M_SPACING, Population, Source, level_for_source, read_population
+from .projection import EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL, equal_area_bounds
 from .redistribution import round_marks, settle
 from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map
 from .sources import (
     DEFAULT_SOURCE, require_river_source, require_worldpop_mosaic,
     require_worldpop_source, source_credit,
 )
-from .statics import CONTINENTAL_AREAS, REGIONS, WORLD_SLICES
+from .statics import CONTINENTAL_AREAS, REGIONS
 
 
 DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
@@ -35,17 +32,6 @@ DEFAULT_OUTPUT = Path("data/output/v4")
 # Retain the former prepare.py digest so existing V4 caches survive rendering changes.
 # Bump this version when this module changes the cached population grids or their metadata.
 POPULATION_CACHE_VERSION = "96df1c300a59cbdccd02f9735116269d816eac0f26e2dcf2e3d3b1cc683b79bb"
-SLICE_TITLES = {
-    "britain-and-ireland": "Britain and Ireland",
-    "gulf-of-guinea": "Gulf of Guinea",
-    "java-and-bali": "Java and Bali",
-    "rhine-meuse": "Rhine–Meuse",
-    "west-and-central-asia": "West and Central Asia",
-}
-
-
-def area_title(name):
-    return SLICE_TITLES.get(name, name.replace("-", " ").replace("_", " ").title())
 
 
 def pinholes(land, marks):
@@ -82,7 +68,7 @@ def local_errors(initial, settled, marks):
     return reports
 
 
-def population_for_run(source, level, cache, key, **reader_options):
+def population_for_run(source, crop, level, cache, key, river_polygons):
     cached = cache.load(f"population-{key}", "metadata", "counts", "land")
     if cached is not None:
         metadata, counts, land = cached
@@ -92,7 +78,7 @@ def population_for_run(source, level, cache, key, **reader_options):
                           river_removed)
 
     print("Reading WorldPop estimates and grouping them into map pixels.", flush=True)
-    population = read_population(source, level, **reader_options)
+    population = read_population(source, crop, level, river_polygons)
     cache.save(f"population-{key}",
                metadata=np.array(json.dumps([population.bounds, population.population, population.lake_removed,
                                              population.window, population.river_removed])),
@@ -142,40 +128,25 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
     return marks, audit
 
 
-def generate(source, output, level, *, slice_name="world",
-             slice_bounds=None, slice_title=None, projection=GEOGRAPHIC, azimuthal=None, annotated=False, raw=False,
-             colour_nodata=False, rivers=None, cache_dir=None, force_rerun=False, report_path=None, **solver_options):
-    if rivers is not None:
-        require_river_source(rivers, source, slice_name, slice_bounds=slice_bounds,
-                             projection=projection, azimuthal=azimuthal)
-    output = output.parent.resolve() / output.name
-    with staged_output(output) as staged:
-        report = render_catalogue(staged, source, level, slice_name, projection,
-                                  annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options,
-                                  slice_bounds=slice_bounds, slice_title=slice_title, azimuthal=azimuthal,
-                                  colour_nodata=colour_nodata, rivers=rivers)
-    if report_path is not None:
-        write_json(report_path, report)
-    return report
-
-
-def render_catalogue(staged, source, level, slice_name, projection,
-                     annotated, raw, cache, solver_options, *, slice_bounds=None, slice_title=None, azimuthal=None,
-                     colour_nodata=False, rivers=None):
+def generate(source, output, crop, level, *, raw=False, annotated=False, colour_nodata=False, rivers=None,
+             cache_dir=None, force_rerun=False, report_path=None, **solver_options):
     start = monotonic()
-    region_bounds = slice_bounds or WORLD_SLICES.get(slice_name)
-    population_key = binary_key = ""
-    river_polygons = None
-    river_file = None
+    river_polygons = river_file = river_credit = None
     if rivers is not None:
+        # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
+        if not math.isclose(source.spacing, WORLDPOP_100M_SPACING, rel_tol=0.01):
+            raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
+        require_river_source(rivers, source, crop)
         river_polygons = lakes.read_polygons(rivers)
         river_file = {"sourceFile": rivers.name, "sha256": file_digest(rivers)}
-    river_credit = OSM_RIVER_CREDIT if river_file else None
+        river_credit = OSM_RIVER_CREDIT
+    cache = ArrayCache(cache_dir, force_rerun)
+    population_key = binary_key = ""
     if cache.directory is not None:
         code = Path(__file__).parent
         population_key = cache_key(
-            [(path.name, file_digest(path)) for path in source.paths], region_bounds, projection,
-            None if azimuthal is None else azimuthal.metadata(),
+            [(path.name, file_digest(path)) for path in source.paths], crop.bounds, crop.projection,
+            None if crop.frame is None else crop.frame.metadata(),
             level.metadata(), np.__version__, version("tifffile"), version("imagecodecs"),
             file_digest(code / "population.py"), file_digest(code / "projection.py"),
             file_digest(code / "statics.py"), POPULATION_CACHE_VERSION,
@@ -187,16 +158,14 @@ def render_catalogue(staged, source, level, slice_name, projection,
             gpu = options.pop("gpu", None)
             binary_key = cache_key(population_key, options, file_digest(Path(gpu)) if gpu else "numpy",
                                    file_digest(code / "redistribution.py"))
-    population = population_for_run(source, level, cache, population_key, slice_name=slice_name,
-                                    slice_bounds=slice_bounds, projection=projection,
-                                    azimuthal=azimuthal, river_polygons=river_polygons)
+    population = population_for_run(source, crop, level, cache, population_key, river_polygons)
     west, _, east, _ = population.bounds
-    earth = EqualEarth(population.bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None
-    wrap_x = earth is None and azimuthal is None and math.isclose(east - west, 360, abs_tol=0.0001)
+    wrap_x = crop.frame is None and math.isclose(east - west, 360, abs_tol=0.0001)
     report = {
-        "slice": slice_name,
+        # A city is reported by its matched name, which can be more specific than the typed query.
+        "slice": "world" if crop.is_world else normalise(crop.title).replace(" ", "-"),
         "sourceFiles": [path.name for path in source.paths],
-        "sourceWindow": None if slice_name == "world" else population.window,
+        "sourceWindow": None if crop.is_world else population.window,
         "sourcePopulation": population.population,
         "lakePopulationRemovedPeople": population.lake_removed,
         "aggregationSeconds": monotonic() - start,
@@ -213,23 +182,18 @@ def render_catalogue(staged, source, level, slice_name, projection,
         report["riverPopulationRemovedPeople"] = population.river_removed
         print(f"The river mask removed estimates for {population.river_removed:,.2f} people in mapped channels.",
               flush=True)
-    projection_metadata = {}
-    projection_name = "Cylindrical equal-area"
-    if projection == EQUAL_AREA:
+    projection_metadata = {} if crop.frame is None else crop.frame.metadata()
+    if crop.projection == EQUAL_AREA:
         projection_metadata = {"crs": EQUAL_AREA_CRS, "projectedBounds": equal_area_bounds(population.bounds)}
-    elif earth is not None:
-        projection_metadata = earth.metadata()
-        projection_name = "Equal Earth"
-    elif azimuthal is not None:
-        projection_metadata = azimuthal.metadata()
-        projection_name = "Lambert Azimuthal Equal Area"
     report.update(projection_metadata)
-    name = slice_title or (area_title(slice_name) if slice_name != "world" else "the World")
-    background = basemap.Basemap(population.bounds, projection, earth, azimuthal=azimuthal, river_polygons=river_polygons)
+    projection_name = {EQUAL_EARTH: "Equal Earth", LAMBERT_AZIMUTHAL: "Lambert Azimuthal Equal Area"}.get(
+        crop.projection, "Cylindrical equal-area")
+
     counts, land = population.counts, population.land
     metadata = level.metadata()
-    outside = None if earth is None else earth.outside(level.width, level.height) & ~land
-    display_land, river_pixels = background.masks(level.width, level.height)
+    outside = crop.frame.outside(level.width, level.height) & ~land if crop.projection == EQUAL_EARTH else None
+    display_land, river_pixels = basemap.Basemap(population.bounds, crop, river_polygons).masks(
+        level.width, level.height)
     display_land |= land
     if river_pixels is not None:
         if raw:
@@ -248,13 +212,13 @@ def render_catalogue(staged, source, level, slice_name, projection,
         metadata.pop("peoplePerMark")
         metadata["maxPeoplePerPixel"] = maximum
         audit = {"aggregatedPopulation": float(counts.sum(dtype=np.float64))}
-        title = f"Raw Population Heatmap: {name}"
+        title = f"Raw Population Heatmap: {crop.title}"
         subtitle = f"WorldPop population estimates"
         lines = [f"Log scale from 0 to {maximum:,.1f} people per pixel."]
     else:
         marks, audit = solve_level(level, counts, land, wrap_x, cache, binary_key, solver_options)
         image = binary_image(display_land, marks, outside=outside, no_coverage=no_coverage)
-        title = f"People As Pixels: {name}"
+        title = f"People As Pixels: {crop.title}"
         subtitle = f"One pixel for every {level.people_per_mark:,} people"
         lines = [
             f"{audit['peopleRepresented']:,} people are represented.",
@@ -262,14 +226,16 @@ def render_catalogue(staged, source, level, slice_name, projection,
             "A diffusion algorithm is used to spread out dense areas and join sparse",
             "areas to a single representative pixel."
         ]
-    cover = image
     if annotated:
-        cover = annotate(image, title, subtitle, lines, population.bounds,
+        image = annotate(image, title, subtitle, lines, population.bounds,
                          projected_bounds=projection_metadata.get("projectedBounds"),
                          projection_name=projection_name,
                          source_credit=source_credit(source), river_credit=river_credit)
-    write_map(staged / MAP_FILENAME, cover, attribution=river_credit)
+    with staged_output(output.parent.resolve() / output.name) as staged:
+        write_map(staged / MAP_FILENAME, image, attribution=river_credit)
     report["levels"].append({**metadata, **audit})
+    if report_path is not None:
+        write_json(report_path, report)
     return report
 
 
@@ -283,7 +249,7 @@ def main():
     engine.add_argument("--gpu", type=Path, default=DEFAULT_GPU,
                         help="path to the compiled Mojo executable (default: %(default)s)")
     engine.add_argument("--cpu", action="store_true", help="use NumPy instead of the GPU")
-    parser.add_argument("--slice", dest="slice_name",
+    parser.add_argument("--slice",
                         help=("world, a city, "
                               f"a region ({', '.join(REGIONS)}), "
                               f"or a continental area ({', '.join(CONTINENTAL_AREAS)})"))
@@ -309,94 +275,56 @@ def main():
     parser.add_argument("--drift-tolerance", type=float, default=0.20,
                         help="allowed change in the population total, in bright pixels' worth of people")
     parser.add_argument("--report", type=Path, help="write population accounting and timing as JSON")
-    args = vars(parser.parse_args())
-    resolution = args.pop("resolution")
-    width, pixel_size = args.pop("width"), args.pop("pixel_size")
-    projection = args["projection"]
-    if pixel_size is not None and (pixel_size < 1 or projection != LAMBERT_AZIMUTHAL):
+    args = parser.parse_args()
+    if args.pixel_size is not None and (args.pixel_size < 1 or args.projection != LAMBERT_AZIMUTHAL):
         parser.error("--pixel-size requires a positive number of metres and --projection lambert-azimuthal")
-    if width is not None and width < 1:
+    if args.width is not None and args.width < 1:
         parser.error("--width must be positive")
-    if resolution is not None and args["source"] is not None:
+    if args.pop_target < 1:
+        parser.error("--pop-target must be positive")
+    if args.resolution is not None and args.source is not None:
         parser.error("use either --resolution to select a WorldPop file or an explicit GeoTIFF path")
-    if args["rivers"] is not None and args["source"] is None and resolution != "100m":
+    if args.rivers is not None and args.source is None and args.resolution != "100m":
         parser.error("--rivers requires --resolution 100m or an explicit 100 m GeoTIFF")
-    cpu = args.pop("cpu")
-    if args["raw"] or cpu:
-        args["gpu"] = None
-    query = (args["slice_name"] or "").strip()
-    name = re.sub(r"\s+", "-", query.lower())
-    city = None
-    if name:
-        name = name.replace("–", "-")
-        if name not in ("world", *WORLD_SLICES):
-            try:
-                city = find_city(query)
-            except (ValueError, OSError) as error:
-                parser.error(str(error))
-            name = city.slug
-            if args["projection"] == LAMBERT_AZIMUTHAL:
-                args["azimuthal"] = LambertAzimuthal(city.longitude, city.latitude, CITY_HALF_SIZE_KM * 1000)
-            else:
-                args["slice_bounds"] = city.bounds()
-            args["slice_title"] = city.label
-            print(f"Matched {city.label} ({city.latitude:.3f}°, {city.longitude:.3f}°). "
-                  f"Selecting about {CITY_HALF_SIZE_KM} km in each direction.", flush=True)
-    args["slice_name"] = name or "world"
-    try:
-        if projection == LAMBERT_AZIMUTHAL:
-            if city is not None:
-                if pixel_size is not None:
-                    width, remainder = divmod(2 * CITY_HALF_SIZE_KM * 1000, pixel_size)
-                    if remainder:
-                        raise ValueError("--pixel-size must divide the city crop width of 100,000 metres")
-            else:
-                if name not in WORLD_SLICES:
-                    raise ValueError("--projection lambert-azimuthal requires a named crop")
-                args["azimuthal"], width = LambertAzimuthal.for_crop(WORLD_SLICES[name], width=width,
-                                                                     pixel_size=pixel_size)
-        if args["source"] is None:
-            if resolution == "100m":
-                args["source"] = require_worldpop_mosaic(args["slice_name"], slice_bounds=args.get("slice_bounds"),
-                                                         projection=projection, azimuthal=args.get("azimuthal"))
-            else:
-                args["source"] = require_worldpop_source()
-        else:
-            args["source"] = Source.from_file(args["source"])
-    except ValueError as error:
-        parser.error(str(error))
-    except OSError as error:
-        parser.exit(1, f"{error}\n")
-    pop_target = args.pop("pop_target")
-    report_path = args.pop("report")
-    if args["output"] is None:
-        prefix = "raw_" if args["raw"] else ""
-        suffix = "" if args["projection"] == GEOGRAPHIC else f"_{args['projection']}"
-        if resolution == "100m":
-            suffix += "_100m"
-        if args["rivers"] is not None:
-            suffix += "_rivers"
-        if args["annotated"]:
-            suffix += "_annotated"
-        output_slice = normalise(query).replace(" ", "-") if city is not None else args["slice_name"]
-        run_name = f"{prefix}{output_slice}_{width}_{pop_target}{suffix}"
-        args["output"] = DEFAULT_OUTPUT / run_name
+    gpu = None if args.raw or args.cpu else args.gpu
 
-    output = args["output"].parent.resolve() / args["output"].name
-    mode = "population heatmap" if args["raw"] else "binary population map"
-    processor = (" on the GPU" if args["gpu"] else " on the CPU") if not args["raw"] else ""
-    title = args.get("slice_title") or area_title(args["slice_name"])
-    print(f"Making a {width:,}-pixel-wide {mode} for {title}{processor}.", flush=True)
-    print(f"Output will be published to {output}", flush=True)
     try:
-        gpu = args["gpu"]
+        crop, width = resolve_crop(args.slice, args.projection, width=args.width, pixel_size=args.pixel_size)
+        if args.source is not None:
+            source = Source.from_file(args.source)
+        elif args.resolution == "100m":
+            source = require_worldpop_mosaic(crop)
+        else:
+            source = require_worldpop_source()
+        crop = crop.for_source(source)
+
+        output = args.output
+        if output is None:
+            suffix = "" if args.projection == GEOGRAPHIC else f"_{args.projection}"
+            if args.resolution == "100m":
+                suffix += "_100m"
+            if args.rivers is not None:
+                suffix += "_rivers"
+            if args.annotated:
+                suffix += "_annotated"
+            output = DEFAULT_OUTPUT / f"{'raw_' if args.raw else ''}{crop.name}_{width}_{args.pop_target}{suffix}"
+        output = output.parent.resolve() / output.name
+        mode = "population heatmap" if args.raw else "binary population map"
+        processor = "" if args.raw else " on the CPU" if gpu is None else " on the GPU"
+        print(f"Making a {width:,}-pixel-wide {mode} for {crop.title}{processor}.", flush=True)
+        print(f"Output will be published to {output}", flush=True)
+
         if gpu is not None and (not gpu.is_file() or not os.access(gpu, os.X_OK)):
             raise ValueError(f"GPU executable is missing or not executable at {gpu}. "
                              "Run 'pixi run --locked build-gpu' to build the default, or use --cpu.")
-        args["level"] = level_for_source(args["source"], width, pop_target, slice_name=args["slice_name"],
-                                         slice_bounds=args.get("slice_bounds"),
-                                         projection=args["projection"], azimuthal=args.get("azimuthal"))
-        generate(**args, cache_dir=Path("data/cache/v3"), report_path=report_path)
-    except (ValueError, OSError, CalledProcessError) as error:
-        parser.exit(1, f"Generation failed for {output}\n{error}\n")
+        level = level_for_source(source, crop, width, args.pop_target)
+        generate(source, output, crop, level, raw=args.raw, annotated=args.annotated,
+                 colour_nodata=args.colour_nodata, rivers=args.rivers, cache_dir=Path("data/cache/v3"),
+                 force_rerun=args.force_rerun, report_path=args.report, gpu=gpu, batch_passes=args.batch_passes,
+                 max_passes=args.max_passes, overflow_tolerance=args.overflow_tolerance,
+                 drift_tolerance=args.drift_tolerance)
+    except ValueError as error:
+        parser.error(str(error))
+    except (OSError, CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
     print(f"Saved {output / MAP_FILENAME}", flush=True)

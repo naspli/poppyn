@@ -6,8 +6,9 @@ from pathlib import Path
 from shlex import quote
 
 from .countries import countries_in_region, longitude_ranges
-from .population import WORLDPOP_100M_SPACING, Source, source_window, window_bounds
-from .projection import EQUAL_EARTH, EqualEarth
+from .crop import read_bounds
+from .population import WORLDPOP_100M_SPACING, Source
+from .projection import LAMBERT_AZIMUTHAL
 
 
 RAW_DIR = Path("data/raw")
@@ -47,12 +48,12 @@ def require_worldpop_files(resolution, sources):
         )
 
 
-def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
+def require_worldpop_mosaic(crop):
     # Country files share one global grid, so crops at a country's edge are not clipped.
     grid = Source((), (-180, -90, 180, 90), WORLDPOP_100M_SPACING)
     with COUNTRY_CODES.open(encoding="utf-8") as data:
         available = set(json.load(data).values())
-    if slice_name == "world":
+    if crop.is_world:
         codes = available
     else:
         if not COUNTRY_BOUNDARIES.is_file():
@@ -64,8 +65,9 @@ def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
                 f"  curl --fail --location --retry 3 --output {partial} {COUNTRY_BOUNDARIES_URL}"
                 f" && mv {partial} {COUNTRY_BOUNDARIES}"
             )
-        bounds = projected_source_bounds(grid, slice_name, slice_bounds, projection, azimuthal)
-        codes = countries_in_region(COUNTRY_BOUNDARIES, bounds, available, azimuthal=azimuthal)
+        azimuthal = crop.frame if crop.projection == LAMBERT_AZIMUTHAL else None
+        codes = countries_in_region(COUNTRY_BOUNDARIES, read_bounds(crop.for_source(grid), grid), available,
+                                    azimuthal=azimuthal)
     if not codes:
         raise ValueError("no WorldPop 100 m country files cover the selected region")
     sources = [country_source(code) for code in sorted(codes)]
@@ -73,22 +75,10 @@ def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
     return Source(tuple(path for path, _ in sources), grid.bounds, grid.spacing)
 
 
-def projected_source_bounds(source, slice_name, slice_bounds, projection, azimuthal):
-    if azimuthal is not None:
-        return azimuthal.geographic_bounds
-    window = source_window(source, slice_name, slice_bounds=slice_bounds)
-    west, south, east, north = window_bounds(source, window)
-    if projection == EQUAL_EARTH:
-        earth = EqualEarth((west, south, east, north), world=slice_name == "world")
-        west = earth.meridian - earth.max_longitude_delta
-        east = earth.meridian + earth.max_longitude_delta
-    return west, south, east, north
-
-
-def require_river_source(path, source, slice_name, *, slice_bounds, projection, azimuthal):
+def require_river_source(path, source, crop):
     if path.exists():
         return
-    west, south, east, north = projected_source_bounds(source, slice_name, slice_bounds, projection, azimuthal)
+    west, south, east, north = read_bounds(crop, source)
     # Include source cells touching the edges, and split a crop that crosses the antimeridian.
     south, north = max(-90, south - 0.001), min(90, north + 0.001)
     ranges = longitude_ranges(west - 0.001, east + 0.001)

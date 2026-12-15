@@ -11,10 +11,9 @@ from tifffile import TiffFile
 from . import lakes
 from .lakes import WaterMask
 from .projection import (
-    EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, EqualEarth, authalic_q, equal_area_bounds, equal_area_northing,
+    EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL, authalic_q, equal_area_bounds, equal_area_northing,
     equal_earth_bands,
 )
-from .statics import WORLD_SLICES
 
 
 WORLDPOP_100M_SPACING = 1 / 1200
@@ -60,11 +59,15 @@ class Level:
         }
 
 
-def source_window(source, slice_name, *, slice_bounds=None):
+def source_window(source, bounds):
+    """Snap geographic bounds outwards to source cells, returning the window and its bounds.
+
+    None selects the whole raster.
+    """
     height, width = source.shape
-    if slice_name == "world" and slice_bounds is None:
-        return 0, height, 0, width
-    west, south, east, north = slice_bounds or WORLD_SLICES[slice_name]
+    if bounds is None:
+        return (0, height, 0, width), source.bounds
+    west, south, east, north = bounds
     raster_west, raster_south, raster_east, raster_north = source.bounds
     cols_per_degree = width / (raster_east - raster_west)
     rows_per_degree = height / (raster_north - raster_south)
@@ -74,36 +77,27 @@ def source_window(source, slice_name, *, slice_bounds=None):
     top = max(0, math.floor(round((raster_north - north) * rows_per_degree, 3)))
     bottom = min(height, math.ceil(round((raster_north - south) * rows_per_degree, 3)))
     if not (top < bottom and left < right):
-        raise ValueError(f"named slice {slice_name!r} does not overlap the source raster")
-    return top, bottom, left, right
+        raise ValueError("the crop does not overlap the source raster")
+    window = top, bottom, left, right
+    return window, window_bounds(source, window)
 
 
-def level_for_source(source, max_width, pop_target, *, slice_name,
-                     slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None):
-    if max_width < 1:
-        raise ValueError("--width must be positive")
-    if pop_target < 1:
-        raise ValueError("--pop-target must be positive")
-    if azimuthal is not None:
-        _, columns = lambert_source_window(source, azimuthal)
+def level_for_source(source, crop, width, pop_target):
+    if crop.projection == LAMBERT_AZIMUTHAL:
+        _, columns = lambert_source_window(source, crop.frame)
         source_width = sum(right - left for left, right, _ in columns)
-        west, south, east, north = azimuthal.bounds
-        ratio = (north - south) / (east - west)
     else:
-        window = source_window(source, slice_name, slice_bounds=slice_bounds)
-        top, bottom, left, right = window
+        (top, bottom, left, right), bounds = source_window(source, crop.bounds)
         source_width = right - left
+    if crop.projection == GEOGRAPHIC:
         ratio = Fraction(bottom - top, source_width)
-        if projection != GEOGRAPHIC:
-            bounds = window_bounds(source, window)
-            projected = (EqualEarth(bounds, world=slice_name == "world").bounds if projection == EQUAL_EARTH
-                         else equal_area_bounds(bounds))
-            west, south, east, north = projected
-            ratio = (north - south) / (east - west)
-    if max_width > source_width:
+    else:
+        west, south, east, north = equal_area_bounds(bounds) if crop.projection == EQUAL_AREA else crop.frame.bounds
+        ratio = (north - south) / (east - west)
+    if width > source_width:
         raise ValueError(f"--width cannot exceed the selected source width of {source_width:,} pixels")
 
-    return Level(max_width, max(1, round(max_width * ratio)), pop_target)
+    return Level(width, max(1, round(width * ratio)), pop_target)
 
 
 @dataclass
@@ -375,7 +369,7 @@ def lambert_source_window(source, azimuthal):
     columns = list(longitude_windows(west, (east - west) / width, width, azimuthal))
     if not columns:
         raise ValueError("the crop does not overlap the source raster")
-    top, bottom, _, _ = source_window(source, "projected crop", slice_bounds=(west, south, east, north))
+    (top, bottom, _, _), _ = source_window(source, (west, south, east, north))
     return (top, bottom, min(left for left, _, _ in columns), max(right for _, right, _ in columns)), columns
 
 
@@ -490,31 +484,23 @@ def validate_population_page(page):
         raise ValueError("expected a single-channel population raster with a NoData tag")
 
 
-def read_population(source: Source, level: Level, *,
-                    slice_name="world", slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
-                    river_polygons=None):
+def read_population(source, crop, level, river_polygons=None):
     """Stream decoded TIFF tiles once and reduce them directly to the requested level."""
-    bounds = source.bounds
-    raster_west, _, raster_east, _ = bounds
-    lake_mask = WaterMask(bounds, source.shape, lakes.read_polygons(lakes.LAKES_PATH),
+    raster_west, _, raster_east, _ = source.bounds
+    lake_mask = WaterMask(source.bounds, source.shape, lakes.read_polygons(lakes.LAKES_PATH),
                           shoreline_band=lakes.SHORELINE_BAND)
     river_mask = None
     if river_polygons is not None:
-        # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
-        if not math.isclose(source.spacing, WORLDPOP_100M_SPACING, rel_tol=0.01):
-            raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
-        river_mask = WaterMask(bounds, source.shape, river_polygons, shoreline_band=0)
-    if azimuthal is not None:
-        return read_lambert_population(source, level, azimuthal, lake_mask, river_mask)
-    window = source_window(source, slice_name, slice_bounds=slice_bounds)
+        river_mask = WaterMask(source.bounds, source.shape, river_polygons, shoreline_band=0)
+    if crop.projection == LAMBERT_AZIMUTHAL:
+        return read_lambert_population(source, level, crop.frame, lake_mask, river_mask)
+    window, bounds = source_window(source, crop.bounds)
     first_row, last_row, first_column, last_column = window
-    if slice_bounds is not None or slice_name != "world":
-        bounds = window_bounds(source, window)
     source_shape = (last_row - first_row, last_column - first_column)
-    earth = EqualEarth(bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None
-    if earth is None:
+    earth = crop.frame
+    if crop.projection != EQUAL_EARTH:
         row_edges = None
-        if projection == EQUAL_AREA:
+        if crop.projection == EQUAL_AREA:
             latitudes = np.linspace(bounds[3], bounds[1], source_shape[0] + 1)
             row_edges = -equal_area_northing(latitudes)  # Rows run from north to south.
         column_windows = [(first_column, last_column, 0)]
@@ -529,7 +515,7 @@ def read_population(source: Source, level: Level, *,
     retained_total = lake_removed = river_removed = 0.0
     for values, valid, in_lake, in_river, top, left, shift in population_chunks(
             source, first_row, last_row, column_windows, lake_mask, river_mask):
-        if earth is None:
+        if crop.projection != EQUAL_EARTH:
             retained_total += float(np.sum(values, dtype=np.float64, where=valid))
             if in_lake is not None:
                 lake_removed += float(np.sum(values, dtype=np.float64, where=in_lake))
