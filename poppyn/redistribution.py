@@ -42,7 +42,6 @@ class Settlement:
     seconds: float
     overflow: float
     mass_drift: float
-    conversion_drift: float
 
 
 def measure(grid, land):
@@ -124,8 +123,7 @@ def settle(counts, land, people_per_mark, *, gpu=None, wrap_x=False,
                              "Increase --max-passes or omit it to continue while excess population is falling.")
         raise ValueError(f"excess population stalled for {passes - last_progress:,} rounds, with {remaining}. "
                          "Check for an overfull land component such as an island, or use a finer grid.")
-    return Settlement(grid, passes, monotonic() - start, overflow, mass - target_mass,
-                      initial_mass - target_mass)
+    return Settlement(grid, passes, monotonic() - start, overflow, mass - target_mass)
 
 
 def _hilbert_tiles(height, width, tile_size):

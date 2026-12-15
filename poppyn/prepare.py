@@ -12,9 +12,8 @@ import numpy as np
 
 from . import basemap, lakes
 from .cache import ArrayCache, cache_key, file_digest
-from .cities import normalise
 from .crop import resolve_crop
-from .output import staged_output, write_json
+from .output import check_output, staged_output, write_json
 from .population import WORLDPOP_100M_SPACING, Population, Source, level_for_source, read_population
 from .projection import EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL, equal_area_bounds
 from .redistribution import round_marks, settle
@@ -30,40 +29,6 @@ DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
 DEFAULT_OUTPUT = Path("data/output/v4")
 # Bump when a change alters cached population grids or solved maps.
 CACHE_VERSION = 1
-
-
-def pinholes(land, marks):
-    interior = land[1:-1, 1:-1] & ~marks[1:-1, 1:-1]
-    height, width = interior.shape
-    for y, x in ((0, 0), (0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1), (2, 2)):
-        interior &= marks[y:y + height, x:x + width]
-    return int(interior.sum())
-
-
-def _sum_aligned_blocks(grid):
-    """Sum aligned 2 × 2 blocks for the error report, padding odd edges."""
-    height, width = grid.shape
-    if height % 2 or width % 2:
-        grid = np.pad(grid, ((0, height % 2), (0, width % 2)))
-    return grid.reshape((height + 1) // 2, 2, (width + 1) // 2, 2).sum(axis=(1, 3))
-
-
-def local_errors(initial, settled, marks):
-    """Report errors against the original and settled population on aligned blocks."""
-    reports = []
-    size = 1
-    marks = marks.astype(np.int32)
-    while initial.shape != (1, 1) and size < 128:
-        size *= 2
-        initial, settled, marks = map(_sum_aligned_blocks, (initial, settled, marks))
-        if size in (2, 8, 32, 128):
-            reports.append({
-                "blockWidth": size,
-                "meanAbsoluteNetErrorMarks": float(np.abs(marks - initial).mean()),
-                "maxAbsoluteNetErrorMarks": float(np.abs(marks - initial).max()),
-                "maxAbsoluteRoundingErrorMarks": float(np.abs(marks - settled).max()),
-            })
-    return reports
 
 
 def population_for_run(source, crop, level, cache, key, river_polygons):
@@ -89,7 +54,7 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
     if cached is not None:
         marks, audit = cached
         print(f"Reusing the {level.width:,}-pixel map from an earlier run.", flush=True)
-        return marks, {**json.loads(audit.item()), "redistributionCacheHit": True}
+        return marks, json.loads(audit.item())
 
     def progress(passes, overflow, drift):
         print(f"  After {passes:,} rounds, dense pixels still hold about {overflow * target:,.0f} "
@@ -103,22 +68,15 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
     total = float(counts.sum(dtype=np.float64))
     marks = round_marks(solved.grid, land, math.floor(total / target + 0.5))
     number_of_marks = int(marks.sum())
-    initial_mass = counts / target
-    settled_mass = np.where(land, solved.grid, 0).astype(np.float64)
     audit = {
         "aggregatedPopulation": total,
         "passes": solved.passes,
         "redistributionSeconds": solved.seconds,
-        "redistributionCacheHit": False,
         "overflowMarks": solved.overflow,
         "massDriftMarks": solved.mass_drift,
-        "floatConversionDriftMarks": solved.conversion_drift,
         "marks": number_of_marks,
         "peopleRepresented": number_of_marks * target,
         "populationRoundingResidualPeople": total - number_of_marks * target,
-        "netRedistributionPeople": float(np.abs(settled_mass - initial_mass).sum() * target / 2),
-        "eligiblePinholes": pinholes(land, marks),
-        "localErrors": local_errors(initial_mass, np.minimum(settled_mass, 1), marks),
     }
     cache.save(f"binary-{key}", marks=marks, audit=np.array(json.dumps(audit)))
     print(f"Placed {number_of_marks:,} bright pixels representing about "
@@ -129,6 +87,8 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
 def generate(source, output, crop, level, *, raw=False, annotated=False, colour_nodata=False, rivers=None,
              cache_dir=None, force_rerun=False, report_path=None, **solver_options):
     start = monotonic()
+    output = output.parent.resolve() / output.name
+    check_output(output)
     river_polygons = river_file = river_credit = None
     if rivers is not None:
         # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
@@ -155,14 +115,12 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
     west, _, east, _ = population.bounds
     wrap_x = crop.frame is None and math.isclose(east - west, 360, abs_tol=0.0001)
     report = {
-        # A city is reported by its matched name, which can be more specific than the typed query.
-        "slice": "world" if crop.is_world else normalise(crop.title).replace(" ", "-"),
+        "slice": crop.name,
         "sourceFiles": [path.name for path in source.paths],
         "sourceWindow": None if crop.is_world else population.window,
         "sourcePopulation": population.population,
         "lakePopulationRemovedPeople": population.lake_removed,
         "aggregationSeconds": monotonic() - start,
-        "levels": [],
     }
     prepared_population = population.population - population.lake_removed - population.river_removed
     print(f"Prepared estimates for about {prepared_population:,.0f} people "
@@ -178,7 +136,6 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
     projection_metadata = {} if crop.frame is None else crop.frame.metadata()
     if crop.projection == EQUAL_AREA:
         projection_metadata = {"crs": EQUAL_AREA_CRS, "projectedBounds": equal_area_bounds(population.bounds)}
-    report.update(projection_metadata)
     projection_name = {EQUAL_EARTH: "Equal Earth", LAMBERT_AZIMUTHAL: "Lambert Azimuthal Equal Area"}.get(
         crop.projection, "Cylindrical equal-area")
 
@@ -206,7 +163,7 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
         metadata["maxPeoplePerPixel"] = maximum
         audit = {"aggregatedPopulation": float(counts.sum(dtype=np.float64))}
         title = f"Raw Population Heatmap: {crop.title}"
-        subtitle = f"WorldPop population estimates"
+        subtitle = "WorldPop population estimates"
         lines = [f"Log scale from 0 to {maximum:,.1f} people per pixel."]
     else:
         marks, audit = solve_level(level, counts, land, wrap_x, cache, binary_key, solver_options)
@@ -224,9 +181,9 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
                          projected_bounds=projection_metadata.get("projectedBounds"),
                          projection_name=projection_name,
                          source_credit=source_credit(source), river_credit=river_credit)
-    with staged_output(output.parent.resolve() / output.name) as staged:
+    with staged_output(output) as staged:
         write_map(staged / MAP_FILENAME, image, attribution=river_credit)
-    report["levels"].append({**metadata, **audit})
+    report |= metadata | audit | projection_metadata
     if report_path is not None:
         write_json(report_path, report)
     return report
