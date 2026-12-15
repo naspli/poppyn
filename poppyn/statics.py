@@ -36,3 +36,12 @@ CONTINENTAL_AREAS = {
 }
 
 WORLD_SLICES = REGIONS | CONTINENTAL_AREAS
+
+# Caption names that title case would get wrong.
+SLICE_TITLES = {
+    "britain-and-ireland": "Britain and Ireland",
+    "gulf-of-guinea": "Gulf of Guinea",
+    "java-and-bali": "Java and Bali",
+    "rhine-meuse": "Rhine–Meuse",
+    "west-and-central-asia": "West and Central Asia",
+}
