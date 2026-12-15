@@ -1,12 +1,12 @@
 """Locate local map data and describe how to obtain missing files."""
 
 import json
+import math
 from pathlib import Path
-import re
 from shlex import quote
 
 from .countries import countries_in_region, longitude_ranges
-from .population import WorldPopMosaic, open_population_grid, raster_bounds, source_window, window_bounds
+from .population import WORLDPOP_100M_SPACING, Source, source_window, window_bounds
 from .projection import EQUAL_EARTH, EqualEarth
 
 
@@ -24,7 +24,7 @@ POSTPASS_URL = "https://postpass.geofabrik.de/api/interpreter"
 
 def require_worldpop_source():
     require_worldpop_files("1km", [(DEFAULT_SOURCE, "0_Mosaicked/v1/1km")])
-    return DEFAULT_SOURCE
+    return Source.from_file(DEFAULT_SOURCE)
 
 
 def country_source(code):
@@ -48,6 +48,8 @@ def require_worldpop_files(resolution, sources):
 
 
 def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
+    # Country files share one global grid, so crops at a country's edge are not clipped.
+    grid = Source((), (-180, -90, 180, 90), WORLDPOP_100M_SPACING)
     with COUNTRY_CODES.open(encoding="utf-8") as data:
         available = set(json.load(data).values())
     if slice_name == "world":
@@ -62,23 +64,20 @@ def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
                 f"  curl --fail --location --retry 3 --output {partial} {COUNTRY_BOUNDARIES_URL}"
                 f" && mv {partial} {COUNTRY_BOUNDARIES}"
             )
-        grid = WorldPopMosaic(())
         bounds = projected_source_bounds(grid, slice_name, slice_bounds, projection, azimuthal)
         codes = countries_in_region(COUNTRY_BOUNDARIES, bounds, available, azimuthal=azimuthal)
     if not codes:
         raise ValueError("no WorldPop 100 m country files cover the selected region")
     sources = [country_source(code) for code in sorted(codes)]
     require_worldpop_files("100m", sources)
-    return WorldPopMosaic(tuple(path for path, _ in sources))
+    return Source(tuple(path for path, _ in sources), grid.bounds, grid.spacing)
 
 
 def projected_source_bounds(source, slice_name, slice_bounds, projection, azimuthal):
     if azimuthal is not None:
         return azimuthal.geographic_bounds
-    with open_population_grid(source) as page:
-        bounds = raster_bounds(page)
-        window = source_window(page.shape, bounds, slice_name, slice_bounds=slice_bounds)
-        west, south, east, north = window_bounds(page, bounds, window)
+    window = source_window(source, slice_name, slice_bounds=slice_bounds)
+    west, south, east, north = window_bounds(source, window)
     if projection == EQUAL_EARTH:
         earth = EqualEarth((west, south, east, north), world=slice_name == "world")
         west = earth.meridian - earth.max_longitude_delta
@@ -118,8 +117,8 @@ def require_river_source(path, source, slice_name, *, slice_bounds, projection, 
 
 
 def source_credit(source):
-    if isinstance(source, WorldPopMosaic) or re.fullmatch(r"[a-z]{3}_pop_2025_CN_100m_R2025A_v1\.tif", source.name):
+    if math.isclose(source.spacing, WORLDPOP_100M_SPACING, rel_tol=0.01):
         return "Population estimates from WorldPop Global2 (2025), 100 m · DOI 10.5258/SOTON/WP00839 · CC BY 4.0"
-    if source.name == DEFAULT_SOURCE.name:
+    if [path.name for path in source.paths] == [DEFAULT_SOURCE.name]:
         return "Population estimates from WorldPop Global2 (2025), R2025A v1 · DOI 10.5258/SOTON/WP00845 · CC BY 4.0"
     return None

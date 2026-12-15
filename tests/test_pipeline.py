@@ -20,7 +20,7 @@ from PIL import Image
 from tifffile import imwrite
 
 from poppyn.cities import find_city
-from poppyn.population import Bins, Level, WorldPopMosaic, lambert_sample_count, level_for_source, read_population
+from poppyn.population import Bins, Level, Source, lambert_sample_count, level_for_source, read_population
 from poppyn.prepare import generate, main as prepare_main
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
 from poppyn.redistribution import _hilbert_tiles, gather, round_marks, settle
@@ -35,6 +35,7 @@ def write_population_tiff(path, counts, nodata="-9999", *, step=0.25, west=12, n
         (34735, "H", 16, (1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326), False),
         (42113, "s", 0, nodata, False),
     ])
+    return Source.from_file(path)
 
 
 class PopulationTests(TestCase):
@@ -51,7 +52,8 @@ class PopulationTests(TestCase):
             b[7, 20] = 50  # Outside the requested window.
             write_population_tiff(first, a, step=step, west=0, north=0)
             write_population_tiff(second, b, step=step, west=8 * step, north=0)
-            population = read_population(WorldPopMosaic((first, second)), Level(24, 16, 1),
+            source = Source((first, second), (-180, -90, 180, 90), step)
+            population = read_population(source, Level(24, 16, 1),
                                          slice_name="fixture", slice_bounds=(0, -16 / 1200, 24 / 1200, 0))
         counts, land = population.counts, population.land
         np.testing.assert_allclose(counts[7:10, 17:20].diagonal(), (19.75, 30, 0))
@@ -85,12 +87,11 @@ class PopulationTests(TestCase):
 
     def test_lambert_city_crop_preserves_population_on_both_sides_of_dateline(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "population.tif"
             values = np.full((20, 3600), -9999, dtype=np.float32)
             values[9, -2] = 20  # 179.8 to 179.9 E, west of the projection centre.
             values[9, 0] = 30  # 180 to 179.9 W, east of the projection centre.
             values[9, 20] = 100  # Outside the crop.
-            write_population_tiff(source, values, step=0.1, west=-180, north=1)
+            source = write_population_tiff(Path(directory) / "population.tif", values, step=0.1, west=-180, north=1)
             population = read_population(source, Level(16, 16, 1), azimuthal=LambertAzimuthal(179.9, 0, 50_000))
         grid, land = population.counts, population.land
         self.assertAlmostEqual(population.population, 50)
@@ -112,13 +113,13 @@ class PopulationTests(TestCase):
 
     def test_lambert_aggregation_handles_whole_cells_and_both_kinds_of_boundary(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "population.tif"
             counts = np.full((16, 16), -9999, dtype=np.float32)
             counts[6, :3] = (8.5, 10, 20)  # West of, centred on and east of x=0.
             counts[0, 2] = 16  # A little over half the cell falls below the north edge.
             counts[0, 15] = 1000  # Entirely east of the crop.
             counts[12, 0] = 0  # A valid cell with no population.
-            write_population_tiff(source, counts, step=0.001, west=-0.0015, north=0.0095)
+            source = write_population_tiff(Path(directory) / "population.tif", counts,
+                                           step=0.001, west=-0.0015, north=0.0095)
             result = read_population(source, Level(4, 4, 1), azimuthal=LambertAzimuthal(0, 0, 1000))
         fine = result.counts
         edge_count = fine[0, 2]
@@ -174,11 +175,10 @@ class PopulationTests(TestCase):
 
     def test_equal_area_regridding_preserves_population_and_nodata(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "population.tif"
             values = np.full((16, 16), -9999, dtype=np.float32)
             values[:, 5] = 0
             values[8, 5] = 400
-            write_population_tiff(source, values)
+            source = write_population_tiff(Path(directory) / "population.tif", values)
             level = level_for_source(source, 16, 200, slice_name="world",
                                      projection="equal-area")
             population = read_population(source, level, projection="equal-area")
@@ -202,8 +202,7 @@ class PopulationTests(TestCase):
     def test_lake_mask_keeps_shores_and_islands_across_source_tile_and_crop_edges(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "population.tif"
-            write_population_tiff(source, np.full((32, 32), 100, dtype=np.float32))
+            source = write_population_tiff(root / "population.tif", np.full((32, 32), 100, dtype=np.float32))
             mask_data = root / "lakes.geojson.gz"
             with gzip.open(mask_data, "wt", encoding="utf-8") as file:
                 json.dump({"features": [{"geometry": {"type": "Polygon", "coordinates": [
@@ -238,14 +237,13 @@ class PopulationTests(TestCase):
 
     def test_equal_earth_slice_includes_extra_population_across_antimeridian(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "population.tif"
             values = np.full((16, 180), -9999, dtype=np.float32)
             values[0, 179] = 100  # Within the original slice.
             values[0, 0] = 50  # Included across the antimeridian.
             values[0, 1] = 100  # Partially within the projected frame.
             values[0, 5] = 1000  # Beyond the projected frame.
             values[15, 179] = 1000  # Outside the latitude window.
-            write_population_tiff(source, values, step=2, west=-180, north=80)
+            source = write_population_tiff(Path(directory) / "population.tif", values, step=2, west=-180, north=80)
             options = {"slice_name": "fixture", "slice_bounds": (156, 52, 180, 80), "projection": EQUAL_EARTH}
             level = level_for_source(source, 12, 100, **options)
             population = read_population(source, level, **options)
@@ -258,13 +256,12 @@ class PopulationTests(TestCase):
     def test_file_metadata_nodata_and_publish(self):
         with TemporaryDirectory() as directory:
             parent = Path(directory)
-            source = parent / "population.tif"
             output = parent / "tiles"
             output.mkdir()
             nodata = np.finfo(np.float32).min
             raw = np.full((4, 5), nodata, dtype=np.float32)
             raw[0, 0], raw[1, 0], raw[2, 4] = 0, 30, 10
-            write_population_tiff(source, raw, str(float(nodata)), west=-30, north=-5)
+            source = write_population_tiff(parent / "population.tif", raw, str(float(nodata)), west=-30, north=-5)
             level = Level(2, 2, 40)
             population = read_population(source, level)
             counts, land = population.counts, population.land
@@ -279,11 +276,10 @@ class PopulationTests(TestCase):
 
     def test_named_slice_crosses_tiff_tile_edges(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory) / "population.tif"
             raw = np.full((18, 20), 1000, dtype=np.float32)
             raw[14:18, 14:19] = np.arange(1, 21).reshape(4, 5)
             raw[15, 15] = -9999
-            write_population_tiff(source, raw)
+            source = write_population_tiff(Path(directory) / "population.tif", raw)
             with patch.dict("poppyn.population.WORLD_SLICES", {"fixture": (15.55, 28.51, 16.74, 29.45)}):
                 population = read_population(source, Level(2, 2, 50), slice_name="fixture")
             counts, land = population.counts, population.land
@@ -424,7 +420,7 @@ class OutputTests(TestCase):
                                     cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(report_path.read_text())
-            self.assertEqual(report["sourceFile"], source.name)
+            self.assertEqual(report["sourceFiles"], [source.name])
             self.assertEqual(report["projectedBounds"], [-50_000, -50_000, 50_000, 50_000])
             self.assertAlmostEqual(report["centreLatitude"], 51.51, places=2)
             self.assertAlmostEqual(report["centralMeridian"], -0.126, places=3)
@@ -483,12 +479,11 @@ class OutputTests(TestCase):
     def test_inland_nodata_has_its_own_colour_on_maps(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "population.tif"
             values = np.full((16, 16), -9999, dtype=np.float32)
             values[4, 4] = 100
             values[8, 4] = 0
             values[8, 8] = 50
-            write_population_tiff(source, values, step=1, west=-8, north=8)
+            source = write_population_tiff(root / "population.tif", values, step=1, west=-8, north=8)
             land_path, lake_path = (root / f"{name}.geojson.gz" for name in ("land", "lake"))
             for path, extent in ((land_path, 6), (lake_path, 3)):
                 ring = [[-extent, -extent], [extent, -extent], [extent, extent], [-extent, extent], [-extent, -extent]]
@@ -527,7 +522,7 @@ class OutputTests(TestCase):
     def test_river_banks_and_island_are_respected_before_aggregation(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "population.tif"
+            path = root / "population.tif"
             rivers = root / "rivers.geojson"
             step = 1 / 1200
             west, north = 12, 33
@@ -535,7 +530,7 @@ class OutputTests(TestCase):
             values[7, 7] = 10  # In the river.
             values[8, 7] = 20  # On the island.
             values[9, 8] = 30  # Just outside the river.
-            write_population_tiff(source, values, step=step, west=west, north=north)
+            source = write_population_tiff(path, values, step=step, west=west, north=north)
 
             def ring(left, top, right, bottom):
                 return [[west + x * step, north - y * step]
@@ -570,7 +565,7 @@ class OutputTests(TestCase):
             values.fill(0)
             values[6, 6] = 10
             values[10, 6] = 100
-            write_population_tiff(source, values, step=step, west=west, north=north)
+            source = write_population_tiff(path, values, step=step, west=west, north=north)
             coarse = generate(source, root / "mixed", Level(8, 8, 100), rivers=rivers, colour_nodata=True)
             self.assertEqual(coarse["levels"][0]["aggregatedPopulation"], 110)
             self.assertEqual(coarse["levels"][0]["marks"], 1)
@@ -580,15 +575,15 @@ class OutputTests(TestCase):
                 self.assertEqual(colours.getpixel((3, 5)), MARK)
                 self.assertEqual(colours.getpixel((4, 3)), LAND)
 
-            write_population_tiff(source, values, step=10 * step, west=west, north=north)
+            source = write_population_tiff(path, values, step=10 * step, west=west, north=north)
             with self.assertRaisesRegex(ValueError, "requires a 100 m WorldPop source"):
                 generate(source, root / "invalid", level, rivers=rivers, **options)
 
     def test_equal_earth_world_distinguishes_outside_from_water(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "world.tif"
-            write_population_tiff(source, np.ones((24, 72), dtype=np.float32), step=5, west=-180, north=60)
+            source = write_population_tiff(root / "world.tif", np.ones((24, 72), dtype=np.float32),
+                                           step=5, west=-180, north=60)
             level = level_for_source(source, 48, 100, slice_name="world",
                                      projection=EQUAL_EARTH)
             for raw in (False, True):
@@ -642,10 +637,10 @@ class OutputTests(TestCase):
     def test_raw_heatmap_colours(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "population.tif"
             output = root / "raw"
-            write_population_tiff(source, np.array([[0, 1, 5], [-9999, 10, 100]], dtype=np.float32),
-                                  west=-30, north=-5)
+            source = write_population_tiff(root / "population.tif",
+                                           np.array([[0, 1, 5], [-9999, 10, 100]], dtype=np.float32),
+                                           west=-30, north=-5)
             with patch("poppyn.prepare.settle", side_effect=AssertionError("raw export ran the solver")):
                 report = generate(source, output, Level(3, 2, 50), raw=True)
             self.assertEqual(report["levels"][0]["maxPeoplePerPixel"], 100)
@@ -687,11 +682,11 @@ class OutputTests(TestCase):
     def test_cached_rerun_reuses_results_and_source_changes_invalidate_them(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "population.tif"
+            path = root / "population.tif"
             output = root / "tiles"
             level = Level(2, 2, 20)
             options = {"cache_dir": root / "cache"}
-            write_population_tiff(source, np.full((2, 2), 5, dtype=np.float32))
+            source = write_population_tiff(path, np.full((2, 2), 5, dtype=np.float32))
             generate(source, output, level, **options)
             original_bytes = (output / "poppyn-map.png").read_bytes()
             with patch("poppyn.prepare.read_population", side_effect=AssertionError("re-read source")), \
@@ -701,7 +696,7 @@ class OutputTests(TestCase):
             report = generate(source, output, level, force_rerun=True, **options)
             self.assertFalse(report["levels"][0]["redistributionCacheHit"])
             self.assertEqual((output / "poppyn-map.png").read_bytes(), original_bytes)
-            write_population_tiff(source, np.full((2, 2), 10, dtype=np.float32))
+            write_population_tiff(path, np.full((2, 2), 10, dtype=np.float32))
             report = generate(source, output, level, **options)
             self.assertEqual(report["levels"][0]["marks"], 2)
             self.assertNotEqual((output / "poppyn-map.png").read_bytes(), original_bytes)

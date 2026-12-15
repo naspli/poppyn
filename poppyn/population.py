@@ -1,6 +1,5 @@
 """Read WorldPop counts into aligned, population-preserving display grids."""
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 import math
@@ -19,27 +18,32 @@ from .statics import WORLD_SLICES
 
 
 WORLDPOP_100M_SPACING = 1 / 1200
-WORLDPOP_100M_BOUNDS = (-180, -90, 180, 90)
 LAMBERT_SAMPLE_SPACING_FRACTION = 1 / 16
 
 
 @dataclass(frozen=True)
-class WorldPopMosaic:
-    """Country rasters on a shared WGS 84 grid, with tiles read on demand."""
+class Source:
+    """One or more population GeoTIFFs on a shared WGS 84 grid, with tiles read on demand."""
 
     paths: tuple[Path, ...]
-    imagewidth = 432_000
-    imagelength = 216_000
-    shape = (imagelength, imagewidth)
+    bounds: tuple[float, float, float, float]  # West, south, east, north.
+    spacing: float  # Cell size in degrees.
 
+    @classmethod
+    def from_file(cls, path):
+        path = Path(path)
+        with TiffFile(path) as tiff:
+            page = tiff.pages[0]
+            validate_population_page(page)
+            source = cls((path,), raster_bounds(page), page.geotiff_tags["ModelPixelScale"][0])
+            if source.shape != page.shape:
+                raise ValueError(f"expected square cells in {path}")
+        return source
 
-@contextmanager
-def open_population_grid(source):
-    if isinstance(source, WorldPopMosaic):
-        yield source
-    else:
-        with TiffFile(source) as tiff:
-            yield tiff.pages[0]
+    @property
+    def shape(self):
+        west, south, east, north = self.bounds
+        return round((north - south) / self.spacing), round((east - west) / self.spacing)
 
 
 @dataclass(frozen=True)
@@ -56,12 +60,12 @@ class Level:
         }
 
 
-def source_window(source_shape, bounds, slice_name, *, slice_bounds=None):
-    height, width = source_shape
+def source_window(source, slice_name, *, slice_bounds=None):
+    height, width = source.shape
     if slice_name == "world" and slice_bounds is None:
         return 0, height, 0, width
     west, south, east, north = slice_bounds or WORLD_SLICES[slice_name]
-    raster_west, raster_south, raster_east, raster_north = bounds
+    raster_west, raster_south, raster_east, raster_north = source.bounds
     cols_per_degree = width / (raster_east - raster_west)
     rows_per_degree = height / (raster_north - raster_south)
     # Round subpixel noise from the stored coordinates before snapping outwards.
@@ -80,24 +84,22 @@ def level_for_source(source, max_width, pop_target, *, slice_name,
         raise ValueError("--width must be positive")
     if pop_target < 1:
         raise ValueError("--pop-target must be positive")
-    with open_population_grid(source) as page:
-        bounds = raster_bounds(page)
-        if azimuthal is not None:
-            _, columns = lambert_source_window(page, bounds, azimuthal)
-            source_width = sum(right - left for left, right, _ in columns)
-            west, south, east, north = azimuthal.bounds
+    if azimuthal is not None:
+        _, columns = lambert_source_window(source, azimuthal)
+        source_width = sum(right - left for left, right, _ in columns)
+        west, south, east, north = azimuthal.bounds
+        ratio = (north - south) / (east - west)
+    else:
+        window = source_window(source, slice_name, slice_bounds=slice_bounds)
+        top, bottom, left, right = window
+        source_width = right - left
+        ratio = Fraction(bottom - top, source_width)
+        if projection != GEOGRAPHIC:
+            bounds = window_bounds(source, window)
+            projected = (EqualEarth(bounds, world=slice_name == "world").bounds if projection == EQUAL_EARTH
+                         else equal_area_bounds(bounds))
+            west, south, east, north = projected
             ratio = (north - south) / (east - west)
-        else:
-            window = source_window(page.shape, bounds, slice_name, slice_bounds=slice_bounds)
-            top, bottom, left, right = window
-            source_width = right - left
-            ratio = Fraction(bottom - top, source_width)
-            if projection != GEOGRAPHIC:
-                bounds = window_bounds(page, bounds, window)
-                projected = (EqualEarth(bounds, world=slice_name == "world").bounds if projection == EQUAL_EARTH
-                             else equal_area_bounds(bounds))
-                west, south, east, north = projected
-                ratio = (north - south) / (east - west)
     if max_width > source_width:
         raise ValueError(f"--width cannot exceed the selected source width of {source_width:,} pixels")
 
@@ -247,8 +249,6 @@ def longitude_windows(left_edge, step, width, earth):
 
 
 def raster_bounds(page):
-    if isinstance(page, WorldPopMosaic):
-        return WORLDPOP_100M_BOUNDS
     tags = page.geotiff_tags or {}
     if tags.get("GeographicTypeGeoKey") != 4326 or tags.get("GTRasterTypeGeoKey") != 1:
         raise ValueError("expected a WGS 84 GeoTIFF with pixel-area coordinates")
@@ -262,18 +262,20 @@ def raster_bounds(page):
         raise ValueError("invalid GeoTIFF scale or origin")
     west = longitude - row_x * scale_x
     north = latitude + row_y * scale_y
-    east = west + page.imagewidth * scale_x
-    south = north - page.imagelength * scale_y
+    height, width = page.shape
+    east = west + width * scale_x
+    south = north - height * scale_y
     if south < -90 or north > 90 or east - west > 360.000001:
         raise ValueError("source raster bounds are outside a geographic grid")
     return west, south, east, north
 
 
-def window_bounds(page, bounds, window):
+def window_bounds(source, window):
     top, bottom, left, right = window
-    west, south, east, north = bounds
-    scale_x = (east - west) / page.imagewidth
-    scale_y = (north - south) / page.imagelength
+    west, south, east, north = source.bounds
+    height, width = source.shape
+    scale_x = (east - west) / width
+    scale_y = (north - south) / height
     return (west + left * scale_x, north - bottom * scale_y,
             west + right * scale_x, north - top * scale_y)
 
@@ -291,14 +293,15 @@ def remove_water(valid, mask, top, left):
 def tiff_chunks(page, segments, first_row, last_row, column_windows):
     # Decode at raster precision because tifffile can reject WorldPop's float32 minimum.
     no_data = page.dtype.type(page.tags["GDAL_NODATA"].value.replace(",", "."))
+    height, width = page.shape
     for segment, (_, _, top, left, _), _ in segments:
         if segment is None:
             continue
-        start_y, end_y = max(top, first_row), min(top + segment.shape[1], last_row, page.imagelength)
+        start_y, end_y = max(top, first_row), min(top + segment.shape[1], last_row, height)
         if start_y >= end_y:
             continue
         for first_column, last_column, shift in column_windows:
-            start_x, end_x = max(left, first_column), min(left + segment.shape[2], last_column, page.imagewidth)
+            start_x, end_x = max(left, first_column), min(left + segment.shape[2], last_column, width)
             if start_x >= end_x:
                 continue
             values = segment[0, start_y - top:end_y - top, start_x - left:end_x - left, 0]
@@ -314,7 +317,7 @@ def window_segments(page, first_row, last_row, columns):
         yield from page.segments(maxworkers=4)
         return
     tile_height, tile_width = page.tilelength, page.tilewidth
-    tiles_across = math.ceil(page.imagewidth / tile_width)
+    tiles_across = math.ceil(page.shape[1] / tile_width)
     tile_columns = sorted({column for start, stop, _ in columns
                            for column in range(start // tile_width, (stop - 1) // tile_width + 1)})
     stream = page.parent.filehandle
@@ -328,26 +331,29 @@ def window_segments(page, first_row, last_row, columns):
                 yield page.decode(stream.read(length), index)
 
 
-def mosaic_chunks(mosaic, first_row, last_row, column_windows):
-    for path in mosaic.paths:
+def source_chunks(source, first_row, last_row, column_windows):
+    """Read a window from each file, giving rows and columns on the source grid."""
+    source_west, _, _, source_north = source.bounds
+    for path in source.paths:
         with TiffFile(path) as tiff:
             page = tiff.pages[0]
             validate_population_page(page)
             west, _, _, north = raster_bounds(page)
             spacing = page.geotiff_tags["ModelPixelScale"][:2]
-            if not all(math.isclose(step, WORLDPOP_100M_SPACING, rel_tol=1e-6) for step in spacing):
-                raise ValueError(f"expected a 3-arc-second WorldPop grid at {path}")
-            row_offset = (90 - north) / WORLDPOP_100M_SPACING
-            column_offset = (west + 180) / WORLDPOP_100M_SPACING
+            if not all(math.isclose(step, source.spacing, rel_tol=1e-6) for step in spacing):
+                raise ValueError(f"expected {source.spacing}° cells at {path}")
+            row_offset = (source_north - north) / source.spacing
+            column_offset = (west - source_west) / source.spacing
             top, left = round(row_offset), round(column_offset)
             # WorldPop stores approximate GeoTIFF origins, a small fraction of one cell off grid.
             if max(abs(top - row_offset), abs(left - column_offset)) > 0.01:
-                raise ValueError(f"WorldPop raster is off the shared 3-arc-second grid at {path}")
+                raise ValueError(f"population raster is off the shared grid at {path}")
 
+            height, width = page.shape
             row_start = max(0, first_row - top)
-            row_stop = min(page.imagelength, last_row - top)
-            columns = [(max(0, start - left), min(page.imagewidth, stop - left), shift)
-                       for start, stop, shift in column_windows if start < left + page.imagewidth and stop > left]
+            row_stop = min(height, last_row - top)
+            columns = [(max(0, start - left), min(width, stop - left), shift)
+                       for start, stop, shift in column_windows if start < left + width and stop > left]
             if row_start >= row_stop or not columns:
                 continue
             segments = window_segments(page, row_start, row_stop, columns)
@@ -355,25 +361,21 @@ def mosaic_chunks(mosaic, first_row, last_row, column_windows):
                 yield values, valid, row + top, column + left, shift
 
 
-def population_chunks(page, first_row, last_row, column_windows, lake_mask, river_mask):
-    if isinstance(page, WorldPopMosaic):
-        chunks = mosaic_chunks(page, first_row, last_row, column_windows)
-    else:
-        chunks = tiff_chunks(page, page.segments(maxworkers=4), first_row, last_row, column_windows)
-    for values, valid, row, column, shift in chunks:
+def population_chunks(source, first_row, last_row, column_windows, lake_mask, river_mask):
+    for values, valid, row, column, shift in source_chunks(source, first_row, last_row, column_windows):
         in_lake = remove_water(valid, lake_mask, row, column)
         in_river = None if river_mask is None else remove_water(valid, river_mask, row, column)
         yield values, valid, in_lake, in_river, row, column, shift
 
 
-def lambert_source_window(page, bounds, azimuthal):
-    west, _, east, _ = bounds
+def lambert_source_window(source, azimuthal):
+    west, _, east, _ = source.bounds
     _, south, _, north = azimuthal.geographic_bounds
-    columns = list(longitude_windows(west, (east - west) / page.imagewidth, page.imagewidth, azimuthal))
+    width = source.shape[1]
+    columns = list(longitude_windows(west, (east - west) / width, width, azimuthal))
     if not columns:
         raise ValueError("the crop does not overlap the source raster")
-    top, bottom, _, _ = source_window(page.shape, bounds, "projected crop",
-                                      slice_bounds=(west, south, east, north))
+    top, bottom, _, _ = source_window(source, "projected crop", slice_bounds=(west, south, east, north))
     return (top, bottom, min(left for left, _, _ in columns), max(right for _, right, _ in columns)), columns
 
 
@@ -400,11 +402,12 @@ def lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, level):
     return max(4, 2 * math.ceil(source_cell_size / (2 * sample_spacing)))
 
 
-def read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mask):
-    window, columns = lambert_source_window(page, bounds, azimuthal)
-    west, south, east, north = bounds
-    dx = (east - west) / page.imagewidth
-    dy = (north - south) / page.imagelength
+def read_lambert_population(source, level, azimuthal, lake_mask, river_mask):
+    window, columns = lambert_source_window(source, azimuthal)
+    west, south, east, north = source.bounds
+    height, width = source.shape
+    dx = (east - west) / width
+    dy = (north - south) / height
     first_row, last_row = window[:2]
     latitude_edges_q = authalic_q(north - np.arange(first_row, last_row + 1) * dy)
     longitude_step = math.radians(dx)
@@ -418,7 +421,7 @@ def read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mas
     centres = (np.arange(samples) + 0.5) / samples
 
     for values, valid, in_lake, in_river, row, col, shift in population_chunks(
-            page, *window[:2], columns, lake_mask, river_mask):
+            source, *window[:2], columns, lake_mask, river_mask):
         accounted = valid
         for removed in (in_lake, in_river):
             if removed is not None:
@@ -473,7 +476,7 @@ def read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mas
             add_projected_counts(counts, land, relative_x, relative_y, sample_weights)
 
     check_population_total(counts, retained_total)
-    return Population(window_bounds(page, bounds, window), retained_total + lake_removed + river_removed,
+    return Population(window_bounds(source, window), retained_total + lake_removed + river_removed,
                       lake_removed, counts, land, window, river_removed)
 
 
@@ -487,70 +490,66 @@ def validate_population_page(page):
         raise ValueError("expected a single-channel population raster with a NoData tag")
 
 
-def read_population(source: Path | WorldPopMosaic, level: Level, *,
+def read_population(source: Source, level: Level, *,
                     slice_name="world", slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
                     river_polygons=None):
     """Stream decoded TIFF tiles once and reduce them directly to the requested level."""
-    with open_population_grid(source) as page:
-        if not isinstance(page, WorldPopMosaic):
-            validate_population_page(page)
-        bounds = raster_bounds(page)
-        raster_west, _, raster_east, _ = bounds
-        lake_mask = WaterMask(bounds, page.shape, lakes.read_polygons(lakes.LAKES_PATH),
-                              shoreline_band=lakes.SHORELINE_BAND)
-        river_mask = None
-        if river_polygons is not None:
-            # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
-            if not isinstance(page, WorldPopMosaic):
-                spacings = page.geotiff_tags["ModelPixelScale"][:2]
-                if not all(math.isclose(step, WORLDPOP_100M_SPACING, rel_tol=0.01) for step in spacings):
-                    raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
-            river_mask = WaterMask(bounds, page.shape, river_polygons, shoreline_band=0)
-        if azimuthal is not None:
-            return read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mask)
-        window = source_window(page.shape, bounds, slice_name, slice_bounds=slice_bounds)
-        first_row, last_row, first_column, last_column = window
-        if slice_bounds is not None or slice_name != "world":
-            bounds = window_bounds(page, bounds, window)
-        source_shape = (last_row - first_row, last_column - first_column)
-        earth = EqualEarth(bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None
+    bounds = source.bounds
+    raster_west, _, raster_east, _ = bounds
+    lake_mask = WaterMask(bounds, source.shape, lakes.read_polygons(lakes.LAKES_PATH),
+                          shoreline_band=lakes.SHORELINE_BAND)
+    river_mask = None
+    if river_polygons is not None:
+        # WorldPop's 100 m WGS 84 grid has three-arc-second cells.
+        if not math.isclose(source.spacing, WORLDPOP_100M_SPACING, rel_tol=0.01):
+            raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
+        river_mask = WaterMask(bounds, source.shape, river_polygons, shoreline_band=0)
+    if azimuthal is not None:
+        return read_lambert_population(source, level, azimuthal, lake_mask, river_mask)
+    window = source_window(source, slice_name, slice_bounds=slice_bounds)
+    first_row, last_row, first_column, last_column = window
+    if slice_bounds is not None or slice_name != "world":
+        bounds = window_bounds(source, window)
+    source_shape = (last_row - first_row, last_column - first_column)
+    earth = EqualEarth(bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None
+    if earth is None:
+        row_edges = None
+        if projection == EQUAL_AREA:
+            latitudes = np.linspace(bounds[3], bounds[1], source_shape[0] + 1)
+            row_edges = -equal_area_northing(latitudes)  # Rows run from north to south.
+        column_windows = [(first_column, last_column, 0)]
+        bins = Bins(source_shape, (level.height, level.width), row_edges=row_edges)
+    else:
+        latitudes = np.linspace(bounds[3], bounds[1], 2 * source_shape[0] + 1)
+        row_edges, scales, weights = equal_earth_bands(latitudes)
+        width = source.shape[1]
+        step = (raster_east - raster_west) / width
+        column_windows = list(longitude_windows(raster_west, step, width, earth))
+        bins = EqualEarthBins(row_edges, level, earth.bounds)
+    retained_total = lake_removed = river_removed = 0.0
+    for values, valid, in_lake, in_river, top, left, shift in population_chunks(
+            source, first_row, last_row, column_windows, lake_mask, river_mask):
         if earth is None:
-            row_edges = None
-            if projection == EQUAL_AREA:
-                latitudes = np.linspace(bounds[3], bounds[1], source_shape[0] + 1)
-                row_edges = -equal_area_northing(latitudes)  # Rows run from north to south.
-            column_windows = [(first_column, last_column, 0)]
-            bins = Bins(source_shape, (level.height, level.width), row_edges=row_edges)
+            retained_total += float(np.sum(values, dtype=np.float64, where=valid))
+            if in_lake is not None:
+                lake_removed += float(np.sum(values, dtype=np.float64, where=in_lake))
+            if in_river is not None:
+                river_removed += float(np.sum(values, dtype=np.float64, where=in_river))
+            bins.add(values, valid, top - first_row, left - first_column)
         else:
-            latitudes = np.linspace(bounds[3], bounds[1], 2 * source_shape[0] + 1)
-            row_edges, scales, weights = equal_earth_bands(latitudes)
-            step = (raster_east - raster_west) / page.imagewidth
-            column_windows = list(longitude_windows(raster_west, step, page.imagewidth, earth))
-            bins = EqualEarthBins(row_edges, level, earth.bounds)
-        retained_total = lake_removed = river_removed = 0.0
-        for values, valid, in_lake, in_river, top, left, shift in population_chunks(
-                page, first_row, last_row, column_windows, lake_mask, river_mask):
-            if earth is None:
-                retained_total += float(np.sum(values, dtype=np.float64, where=valid))
-                if in_lake is not None:
-                    lake_removed += float(np.sum(values, dtype=np.float64, where=in_lake))
-                if in_river is not None:
-                    river_removed += float(np.sum(values, dtype=np.float64, where=in_river))
-                bins.add(values, valid, top - first_row, left - first_column)
-            else:
-                first_band = 2 * (top - first_row)
-                bands = slice(first_band, first_band + 2 * values.shape[0])
-                west = raster_west - earth.meridian + left * step + shift
-                chunk = EqualEarthChunk(values, valid, first_band, scales[bands], weights[bands], west, step)
-                west, _, east, _ = earth.bounds
-                retained_total += chunk.total(west, east)
-                bins.add(chunk)
-                if in_lake is not None:
-                    chunk.set_population(values, in_lake)
-                    lake_removed += chunk.total(west, east)
-                if in_river is not None:
-                    chunk.set_population(values, in_river)
-                    river_removed += chunk.total(west, east)
+            first_band = 2 * (top - first_row)
+            bands = slice(first_band, first_band + 2 * values.shape[0])
+            west = raster_west - earth.meridian + left * step + shift
+            chunk = EqualEarthChunk(values, valid, first_band, scales[bands], weights[bands], west, step)
+            west, _, east, _ = earth.bounds
+            retained_total += chunk.total(west, east)
+            bins.add(chunk)
+            if in_lake is not None:
+                chunk.set_population(values, in_lake)
+                lake_removed += chunk.total(west, east)
+            if in_river is not None:
+                chunk.set_population(values, in_river)
+                river_removed += chunk.total(west, east)
 
     check_population_total(bins.counts, retained_total)
     return Population(bounds, retained_total + lake_removed + river_removed, lake_removed, bins.counts, bins.land,
