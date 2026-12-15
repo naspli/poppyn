@@ -79,10 +79,10 @@ def source_window(source_shape, bounds, slice_name, slice_window, *, slice_bound
     return top, bottom, left, right
 
 
-def levels_for_source(source, max_width, pop_target, *, tile_width=None, slice_name, slice_window,
-                      slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None):
-    if max_width < 1 or (tile_width is not None and tile_width < 1):
-        raise ValueError("--width and --tile-width must be positive")
+def level_for_source(source, max_width, pop_target, *, slice_name, slice_window,
+                     slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None):
+    if max_width < 1:
+        raise ValueError("--width must be positive")
     if pop_target < 1:
         raise ValueError("--pop-target must be positive")
     with open_population_grid(source) as page:
@@ -106,16 +106,7 @@ def levels_for_source(source, max_width, pop_target, *, tile_width=None, slice_n
     if max_width > source_width:
         raise ValueError(f"--width cannot exceed the selected source width of {source_width:,} pixels")
 
-    widths = []
-    width = tile_width or max_width
-    while width < max_width:
-        widths.append(width)
-        width *= 2
-    widths.append(max_width)
-    sizes = [(width, max(1, round(width * ratio))) for width in widths]
-    largest_width, largest_height = sizes[-1]
-    population_scale = pop_target * largest_width * largest_height
-    return [Level(width, height, round(Fraction(population_scale, width * height))) for width, height in sizes]
+    return Level(max_width, max(1, round(max_width * ratio)), pop_target)
 
 
 @dataclass
@@ -123,7 +114,8 @@ class Population:
     bounds: tuple[float, float, float, float]
     population: float
     lake_removed: float
-    grids: list[tuple[np.ndarray, np.ndarray]]
+    counts: np.ndarray
+    land: np.ndarray
     window: tuple[int, int, int, int]
     river_removed: float = 0
 
@@ -403,18 +395,17 @@ def add_projected_counts(total, coverage, relative_x, relative_y, weights):
     coverage[output_y, output_x] = True
 
 
-def lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, levels):
-    """Choose one sample grid for all source tiles and output levels in this crop."""
+def lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, level):
+    """Choose one sample grid for all source tiles in this crop."""
     left, bottom, right, top = azimuthal.bounds
-    finest_cell_size = min((right - left) / max(level.width for level in levels),
-                           (top - bottom) / max(level.height for level in levels))
-    sample_spacing = finest_cell_size * LAMBERT_SAMPLE_SPACING_FRACTION
+    cell_size = min((right - left) / level.width, (top - bottom) / level.height)
+    sample_spacing = cell_size * LAMBERT_SAMPLE_SPACING_FRACTION
     source_cell_size = azimuthal.source_cell_spacing(latitude_edges_q, longitude_step)
     # Keep the grid even so a boundary through a source cell's centre splits it symmetrically.
     return max(4, 2 * math.ceil(source_cell_size / (2 * sample_spacing)))
 
 
-def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_mask):
+def read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mask):
     window, columns = lambert_source_window(page, bounds, azimuthal)
     west, south, east, north = bounds
     dx = (east - west) / page.imagewidth
@@ -424,10 +415,10 @@ def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_ma
     longitude_step = math.radians(dx)
     left, bottom, right, top = azimuthal.bounds
     extent_x, extent_y = right - left, top - bottom
-    counts = [np.zeros((level.height, level.width), dtype=np.float64) for level in levels]
-    land = [np.zeros(grid.shape, dtype=bool) for grid in counts]
+    counts = np.zeros((level.height, level.width), dtype=np.float64)
+    land = np.zeros(counts.shape, dtype=bool)
     retained_total = lake_removed = river_removed = 0.0
-    samples = lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, levels)
+    samples = lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, level)
     print(f"Sampling source cells near pixel or crop edges on a {samples} × {samples} grid.", flush=True)
     centres = (np.arange(samples) + 0.5) / samples
 
@@ -448,16 +439,14 @@ def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_ma
         radius = azimuthal.cell_radius(x, y, upper_q, lower_q, longitude_step)
         relative_x, relative_y = (x - left) / extent_x, (top - y) / extent_y
         whole = is_land & (x >= left) & (x < right) & (y > bottom) & (y <= top)
-        for level in levels:
-            column = relative_x * level.width
-            row_index = relative_y * level.height
-            whole &= np.abs(column - np.rint(column)) > radius * level.width / extent_x
-            whole &= np.abs(row_index - np.rint(row_index)) > radius * level.height / extent_y
+        column = relative_x * level.width
+        row_index = relative_y * level.height
+        whole &= np.abs(column - np.rint(column)) > radius * level.width / extent_x
+        whole &= np.abs(row_index - np.rint(row_index)) > radius * level.height / extent_y
         if whole.any():
             whole_weights = weight[whole]
             retained_total += whole_weights.sum()
-            for total, coverage in zip(counts, land):
-                add_projected_counts(total, coverage, relative_x[whole], relative_y[whole], whole_weights)
+            add_projected_counts(counts, land, relative_x[whole], relative_y[whole], whole_weights)
 
         outside = (x + radius < left) | (x - radius > right) | (y + radius < bottom) | (y - radius > top)
         sample = ~(whole | outside)
@@ -486,19 +475,16 @@ def read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_ma
             relative_x = (x[sample_rows, sample_columns] - left) / extent_x
             relative_y = (top - y[sample_rows, sample_columns]) / extent_y
             sample_weights = weight[sample_rows]
-            for total, coverage in zip(counts, land):
-                add_projected_counts(total, coverage, relative_x, relative_y, sample_weights)
+            add_projected_counts(counts, land, relative_x, relative_y, sample_weights)
 
-    grids = list(zip(counts, land))
-    check_population_totals(grids, retained_total)
+    check_population_total(counts, retained_total)
     return Population(window_bounds(page, bounds, window), retained_total + lake_removed + river_removed,
-                      lake_removed, grids, window, river_removed)
+                      lake_removed, counts, land, window, river_removed)
 
 
-def check_population_totals(grids, retained_total):
-    for counts, _ in grids:
-        if not math.isclose(counts.sum(), retained_total, rel_tol=1e-12, abs_tol=1e-6):
-            raise ValueError(f"the {counts.shape[1]:,}-pixel map lost population during aggregation")
+def check_population_total(counts, retained_total):
+    if not math.isclose(counts.sum(), retained_total, rel_tol=1e-12, abs_tol=1e-6):
+        raise ValueError(f"the {counts.shape[1]:,}-pixel map lost population during aggregation")
 
 
 def validate_population_page(page):
@@ -506,10 +492,10 @@ def validate_population_page(page):
         raise ValueError("expected a single-channel population raster with a NoData tag")
 
 
-def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
+def read_population(source: Path | WorldPopMosaic, level: Level, *,
                     slice_name="world", slice_window=None, slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
                     river_polygons=None):
-    """Stream decoded TIFF tiles once and reduce each requested level directly."""
+    """Stream decoded TIFF tiles once and reduce them directly to the requested level."""
     with open_population_grid(source) as page:
         if not isinstance(page, WorldPopMosaic):
             validate_population_page(page)
@@ -526,7 +512,7 @@ def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
                     raise ValueError("--rivers requires a 100 m WorldPop source (3-arc-second cells)")
             river_mask = WaterMask(bounds, page.shape, river_polygons, shoreline_band=0)
         if azimuthal is not None:
-            return read_lambert_population(page, bounds, levels, azimuthal, lake_mask, river_mask)
+            return read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mask)
         window = source_window(page.shape, bounds, slice_name, slice_window, slice_bounds=slice_bounds)
         first_row, last_row, first_column, last_column = window
         if slice_window is not None or slice_bounds is not None or slice_name != "world":
@@ -539,13 +525,13 @@ def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
                 latitudes = np.linspace(bounds[3], bounds[1], source_shape[0] + 1)
                 row_edges = -equal_area_northing(latitudes)  # Rows run from north to south.
             column_windows = [(first_column, last_column, 0)]
-            accumulators = [Bins(source_shape, (level.height, level.width), row_edges=row_edges) for level in levels]
+            bins = Bins(source_shape, (level.height, level.width), row_edges=row_edges)
         else:
             latitudes = np.linspace(bounds[3], bounds[1], 2 * source_shape[0] + 1)
             row_edges, scales, weights = equal_earth_bands(latitudes)
             step = (raster_east - raster_west) / page.imagewidth
             column_windows = list(longitude_windows(raster_west, step, page.imagewidth, earth))
-            accumulators = [EqualEarthBins(row_edges, level, earth.bounds) for level in levels]
+            bins = EqualEarthBins(row_edges, level, earth.bounds)
         retained_total = lake_removed = river_removed = 0.0
         for values, valid, in_lake, in_river, top, left, shift in population_chunks(
                 page, first_row, last_row, column_windows, lake_mask, river_mask):
@@ -555,8 +541,7 @@ def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
                     lake_removed += float(np.sum(values, dtype=np.float64, where=in_lake))
                 if in_river is not None:
                     river_removed += float(np.sum(values, dtype=np.float64, where=in_river))
-                for bins in accumulators:
-                    bins.add(values, valid, top - first_row, left - first_column)
+                bins.add(values, valid, top - first_row, left - first_column)
             else:
                 first_band = 2 * (top - first_row)
                 bands = slice(first_band, first_band + 2 * values.shape[0])
@@ -564,8 +549,7 @@ def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
                 chunk = EqualEarthChunk(values, valid, first_band, scales[bands], weights[bands], west, step)
                 west, _, east, _ = earth.bounds
                 retained_total += chunk.total(west, east)
-                for bins in accumulators:
-                    bins.add(chunk)
+                bins.add(chunk)
                 if in_lake is not None:
                     chunk.set_population(values, in_lake)
                     lake_removed += chunk.total(west, east)
@@ -573,7 +557,6 @@ def read_population(source: Path | WorldPopMosaic, levels: list[Level], *,
                     chunk.set_population(values, in_river)
                     river_removed += chunk.total(west, east)
 
-    grids = [(bins.counts, bins.land) for bins in accumulators]
-    check_population_totals(grids, retained_total)
-    return Population(bounds, retained_total + lake_removed + river_removed, lake_removed, grids, window,
-                      river_removed)
+    check_population_total(bins.counts, retained_total)
+    return Population(bounds, retained_total + lake_removed + river_removed, lake_removed, bins.counts, bins.land,
+                      window, river_removed)

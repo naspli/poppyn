@@ -13,7 +13,7 @@ from .render import MAP_FILENAME
 def staged_output(output):
     """Yield a staging directory that replaces `output` when the block succeeds."""
     if output.exists() and (not output.is_dir() or any(
-            item.name != MAP_FILENAME and not item.name.startswith("tiles_") for item in output.iterdir())):
+            item.name != MAP_FILENAME for item in output.iterdir())):
         raise ValueError(f"output must be empty or an existing Poppyn map directory: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as directory:

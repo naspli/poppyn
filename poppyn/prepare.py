@@ -16,13 +16,13 @@ from . import basemap, lakes
 from .cache import ArrayCache, cache_key, file_digest
 from .cities import CITY_HALF_SIZE_KM, find_city, normalise
 from .output import staged_output, write_json
-from .population import Population, WorldPopMosaic, levels_for_source, read_population
+from .population import Population, WorldPopMosaic, level_for_source, read_population
 from .projection import (
     EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
     EqualEarth, LambertAzimuthal, equal_area_bounds,
 )
 from .redistribution import round_marks, settle
-from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map, write_tiles
+from .render import MAP_FILENAME, OSM_RIVER_CREDIT, annotate, binary_image, heatmap_image, write_map
 from .sources import (
     DEFAULT_SOURCE, projected_source_bounds, require_natural_earth, require_river_source, require_worldpop_mosaic,
     require_worldpop_source, source_credit,
@@ -82,22 +82,21 @@ def local_errors(initial, settled, marks):
     return reports
 
 
-def population_for_run(source, levels, cache, key, **reader_options):
-    fields = [f"{kind}_{level.width}" for level in levels for kind in ("counts", "land")]
-    cached = cache.load(f"population-{key}", "metadata", *fields)
+def population_for_run(source, level, cache, key, **reader_options):
+    cached = cache.load(f"population-{key}", "metadata", "counts", "land")
     if cached is not None:
-        metadata, *arrays = cached
+        metadata, counts, land = cached
         bounds, total, lake_removed, window, river_removed = json.loads(metadata.item())
         print("Reusing population estimates from an earlier run.", flush=True)
-        return Population(tuple(bounds), total, lake_removed, list(zip(arrays[::2], arrays[1::2])),
-                          tuple(window), river_removed)
+        return Population(tuple(bounds), total, lake_removed, counts, land, tuple(window),
+                          river_removed)
 
     print("Reading WorldPop estimates and grouping them into map pixels.", flush=True)
-    population = read_population(source, levels, **reader_options)
+    population = read_population(source, level, **reader_options)
     cache.save(f"population-{key}",
                metadata=np.array(json.dumps([population.bounds, population.population, population.lake_removed,
                                              population.window, population.river_removed])),
-               **dict(zip(fields, (array for grid in population.grids for array in grid))))
+               counts=population.counts, land=population.land)
     return population
 
 
@@ -143,7 +142,7 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
     return marks, audit
 
 
-def generate(source, output, levels, *, tile_width=None, slice_name="world", slice_window=None,
+def generate(source, output, level, *, slice_name="world", slice_window=None,
              slice_bounds=None, slice_title=None, projection=GEOGRAPHIC, azimuthal=None, annotated=False, raw=False,
              colour_nodata=False, rivers=None, cache_dir=None, force_rerun=False, report_path=None, **solver_options):
     if (slice_window is not None or slice_bounds is not None) and (not slice_name or slice_name == "world"):
@@ -154,8 +153,8 @@ def generate(source, output, levels, *, tile_width=None, slice_name="world", sli
                              projection=projection, azimuthal=azimuthal)
     output = output.parent.resolve() / output.name
     with staged_output(output) as staged:
-        report = render_catalogue(staged, source, levels, tile_width, slice_name, slice_window,
-                                  projection, annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options,
+        report = render_catalogue(staged, source, level, slice_name, slice_window, projection,
+                                  annotated, raw, ArrayCache(cache_dir, force_rerun), solver_options,
                                   slice_bounds=slice_bounds, slice_title=slice_title, azimuthal=azimuthal,
                                   colour_nodata=colour_nodata, rivers=rivers)
     if report_path is not None:
@@ -163,7 +162,7 @@ def generate(source, output, levels, *, tile_width=None, slice_name="world", sli
     return report
 
 
-def render_catalogue(staged, source, levels, tile_width, slice_name, slice_window, projection,
+def render_catalogue(staged, source, level, slice_name, slice_window, projection,
                      annotated, raw, cache, solver_options, *, slice_bounds=None, slice_title=None, azimuthal=None,
                      colour_nodata=False, rivers=None):
     start = monotonic()
@@ -183,7 +182,7 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
         population_key = cache_key(
             source_key, slice_window, region_bounds, projection,
             None if azimuthal is None else azimuthal.metadata(),
-            [level.metadata() for level in levels], np.__version__, version("tifffile"), version("imagecodecs"),
+            level.metadata(), np.__version__, version("tifffile"), version("imagecodecs"),
             file_digest(code / "population.py"), file_digest(code / "projection.py"),
             file_digest(code / "statics.py"), POPULATION_CACHE_VERSION,
             file_digest(Path(lakes.__file__)), file_digest(lakes.LAKES_PATH),
@@ -194,7 +193,7 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
             gpu = options.pop("gpu", None)
             binary_key = cache_key(population_key, options, file_digest(Path(gpu)) if gpu else "numpy",
                                    file_digest(code / "redistribution.py"))
-    population = population_for_run(source, levels, cache, population_key, slice_name=slice_name,
+    population = population_for_run(source, level, cache, population_key, slice_name=slice_name,
                                     slice_window=slice_window, slice_bounds=slice_bounds, projection=projection,
                                     azimuthal=azimuthal, river_polygons=river_polygons)
     west, _, east, _ = population.bounds
@@ -223,10 +222,6 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
         report["riverPopulationRemovedPeople"] = population.river_removed
         print(f"The river mask removed estimates for {population.river_removed:,.2f} people in mapped channels.",
               flush=True)
-    tiles_directory = staged / f"tiles_{tile_width}"
-    manifest = {"version": 3, "tileSize": tile_width, "bounds": population.bounds, "levels": []}
-    if river_credit:
-        manifest["attribution"] = river_credit
     projection_metadata = {}
     projection_name = "Cylindrical equal-area"
     if projection == EQUAL_AREA:
@@ -237,66 +232,53 @@ def render_catalogue(staged, source, levels, tile_width, slice_name, slice_windo
     elif azimuthal is not None:
         projection_metadata = azimuthal.metadata()
         projection_name = "Lambert Azimuthal Equal Area"
-    manifest.update(projection_metadata)
     report.update(projection_metadata)
-    if raw:
-        manifest.update(kind="raw", colourScale="log1p")
     name = slice_title or (area_title(slice_name) if slice_name != "world" else "the World")
     background = basemap.Basemap(population.bounds, projection, earth, azimuthal=azimuthal, river_polygons=river_polygons)
-    for split, (level, (counts, land)) in enumerate(zip(levels, population.grids)):
-        metadata = level.metadata()
-        outside = None if earth is None else earth.outside(level.width, level.height) & ~land
-        display_land, river_pixels = background.masks(level.width, level.height)
-        display_land |= land
-        if river_pixels is not None:
-            if raw:
-                river_pixels &= ~land  # Keep estimated population visible in the heatmap.
-            display_land &= ~river_pixels
-        no_coverage = None
-        if colour_nodata:
-            no_coverage = display_land & ~land
-            if outside is not None:
-                no_coverage &= ~outside
-            if not no_coverage.any():
-                no_coverage = None
+    counts, land = population.counts, population.land
+    metadata = level.metadata()
+    outside = None if earth is None else earth.outside(level.width, level.height) & ~land
+    display_land, river_pixels = background.masks(level.width, level.height)
+    display_land |= land
+    if river_pixels is not None:
         if raw:
-            print(f"Colouring the {level.width:,} by {level.height:,} map by estimated population.", flush=True)
-            image, maximum = heatmap_image(counts, display_land, outside=outside, no_coverage=no_coverage)
-            metadata.pop("peoplePerMark")
-            metadata["maxPeoplePerPixel"] = maximum
-            audit = {"aggregatedPopulation": float(counts.sum(dtype=np.float64))}
-            title = f"Raw Population Heatmap: {name}"
-            subtitle = f"WorldPop population estimates"
-            lines = [f"Log scale from 0 to {maximum:,.1f} people per pixel."]
-        else:
-            marks, audit = solve_level(level, counts, land, wrap_x, cache,
-                                       cache_key(binary_key, level.width), solver_options)
-            image = binary_image(display_land, marks, outside=outside, no_coverage=no_coverage)
-            title = f"People As Pixels: {name}"
-            subtitle = f"One pixel for every {level.people_per_mark:,} people"
-            lines = [
-                f"{audit['peopleRepresented']:,} people are represented.",
-                f"{audit['marks']:,} white pixels are placed at their approximate locations.",
-                "A diffusion algorithm is used to spread out dense areas and join sparse",
-                "areas to a single representative pixel."
-            ]
-        tile_count = bytes_written = 0
-        if tile_width is not None:
-            tile_count, bytes_written = write_tiles(tiles_directory / str(split), image, tile_width=tile_width,
-                                                    attribution=river_credit)
-            manifest["levels"].append({"split": split, **metadata})
-            print(f"Saved {tile_count:,} tiles for the {level.width:,}-pixel map.", flush=True)
-        if split == len(levels) - 1:
-            cover = image
-            if annotated:
-                cover = annotate(image, title, subtitle, lines, population.bounds,
-                                 projected_bounds=projection_metadata.get("projectedBounds"),
-                                 projection_name=projection_name,
-                                 source_credit=source_credit(source), river_credit=river_credit)
-            write_map(staged / MAP_FILENAME, cover, raw=raw, attribution=river_credit)
-        report["levels"].append({**metadata, **audit, "tiles": tile_count, "tileBytes": bytes_written})
-    if tile_width is not None:
-        write_json(tiles_directory / "manifest.json", manifest)
+            river_pixels &= ~land  # Keep estimated population visible in the heatmap.
+        display_land &= ~river_pixels
+    no_coverage = None
+    if colour_nodata:
+        no_coverage = display_land & ~land
+        if outside is not None:
+            no_coverage &= ~outside
+        if not no_coverage.any():
+            no_coverage = None
+    if raw:
+        print(f"Colouring the {level.width:,} by {level.height:,} map by estimated population.", flush=True)
+        image, maximum = heatmap_image(counts, display_land, outside=outside, no_coverage=no_coverage)
+        metadata.pop("peoplePerMark")
+        metadata["maxPeoplePerPixel"] = maximum
+        audit = {"aggregatedPopulation": float(counts.sum(dtype=np.float64))}
+        title = f"Raw Population Heatmap: {name}"
+        subtitle = f"WorldPop population estimates"
+        lines = [f"Log scale from 0 to {maximum:,.1f} people per pixel."]
+    else:
+        marks, audit = solve_level(level, counts, land, wrap_x, cache, binary_key, solver_options)
+        image = binary_image(display_land, marks, outside=outside, no_coverage=no_coverage)
+        title = f"People As Pixels: {name}"
+        subtitle = f"One pixel for every {level.people_per_mark:,} people"
+        lines = [
+            f"{audit['peopleRepresented']:,} people are represented.",
+            f"{audit['marks']:,} white pixels are placed at their approximate locations.",
+            "A diffusion algorithm is used to spread out dense areas and join sparse",
+            "areas to a single representative pixel."
+        ]
+    cover = image
+    if annotated:
+        cover = annotate(image, title, subtitle, lines, population.bounds,
+                         projected_bounds=projection_metadata.get("projectedBounds"),
+                         projection_name=projection_name,
+                         source_credit=source_credit(source), river_credit=river_credit)
+    write_map(staged / MAP_FILENAME, cover, attribution=river_credit)
+    report["levels"].append({**metadata, **audit})
     return report
 
 
@@ -324,7 +306,6 @@ def main():
                            help="side length of a Lambert Azimuthal pixel at full resolution, in metres")
     parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH, LAMBERT_AZIMUTHAL),
                         default=GEOGRAPHIC, help="map grid (default: %(default)s)")
-    parser.add_argument("--tile-width", type=int, help="also export tiles of this size at multiple zoom steps")
     parser.add_argument("--pop-target", type=int, required=True, help="people represented by one bright pixel")
     parser.add_argument("--annotated", action="store_true", help="draw a title and credits on the map")
     parser.add_argument("--colour-nodata", action="store_true", help="use a distinct shade for inland NoData")
@@ -410,7 +391,6 @@ def main():
         parser.error(str(error))
     except OSError as error:
         parser.exit(1, f"{error}\n")
-    tile_width = args["tile_width"]
     pop_target = args.pop("pop_target")
     report_path = args.pop("report")
     if args["output"] is None:
@@ -437,10 +417,9 @@ def main():
         if gpu is not None and (not gpu.is_file() or not os.access(gpu, os.X_OK)):
             raise ValueError(f"GPU executable is missing or not executable at {gpu}. "
                              "Run 'pixi run --locked build-gpu' to build the default, or use --cpu.")
-        args["levels"] = levels_for_source(args["source"], width, pop_target, tile_width=tile_width,
-                                           slice_name=args["slice_name"], slice_window=window,
-                                           slice_bounds=args.get("slice_bounds"), projection=args["projection"],
-                                           azimuthal=args.get("azimuthal"))
+        args["level"] = level_for_source(args["source"], width, pop_target, slice_name=args["slice_name"],
+                                         slice_window=window, slice_bounds=args.get("slice_bounds"),
+                                         projection=args["projection"], azimuthal=args.get("azimuthal"))
         generate(**args, cache_dir=Path("data/cache/v3"), report_path=report_path)
     except (ValueError, OSError, CalledProcessError) as error:
         parser.exit(1, f"Generation failed for {output}\n{error}\n")
