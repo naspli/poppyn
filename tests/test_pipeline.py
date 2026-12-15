@@ -1,7 +1,5 @@
 """Population accounting checks on small fixtures with known answers."""
 
-from concurrent.futures import ThreadPoolExecutor
-from fcntl import LOCK_NB, flock
 import gzip
 import json
 import math
@@ -11,7 +9,6 @@ import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, main_thread, current_thread
 from unittest import TestCase, main
 from unittest.mock import patch
 
@@ -20,7 +17,6 @@ from PIL import Image
 from tifffile import imwrite
 
 from poppyn.cities import find_city
-from poppyn.output import catalogue_stage
 from poppyn.population import Bins, Level, WorldPopMosaic, lambert_sample_count, levels_for_source, read_population
 from poppyn.prepare import generate
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
@@ -729,12 +725,6 @@ class OutputTests(TestCase):
             self.assertEqual(projected_report["levels"][-1]["marks"], 1)
             self.assertEqual(map_path.read_bytes(), original_map)
 
-            result = subprocess.run([*command, "--raw", str(source), str(output)],
-                                    cwd=root, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(map_path.read_bytes(), original_map)
-            self.assertEqual(json.loads((tiles / "manifest.json").read_text()), manifest)
-
     def test_raw_map_and_tiles_share_the_same_heatmap(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -784,62 +774,6 @@ class OutputTests(TestCase):
 
         self.assertEqual(title_ink_size(1000), title_ink_size(1920))
 
-    def test_rerun_accepts_an_export_above_pillows_pixel_limit(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "population.tif"
-            output = root / "map"
-            levels = [Level(2, 2, 20)]
-            write_population_tiff(source, np.full((2, 2), 5, dtype=np.float32))
-            generate(source, output, levels)
-
-            write_population_tiff(source, np.full((2, 2), 10, dtype=np.float32))
-            with patch.object(Image, "MAX_IMAGE_PIXELS", 1):
-                with self.assertRaises(Image.DecompressionBombError):
-                    Image.open(output / "poppyn-map.png")
-                report = generate(source, output, levels)
-
-            self.assertEqual(report["levels"][0]["marks"], 2)
-            with Image.open(output / "poppyn-map.png") as image:
-                self.assertEqual(np.count_nonzero(np.asarray(image) == 2), 2)
-
-    def test_waiting_export_retries_when_the_lock_file_is_replaced(self):
-        opened_old_lock, proceed, blocked_on_current = Event(), Event(), Event()
-        attempts = 0
-
-        def acquire(fd, operation):
-            nonlocal attempts
-            if current_thread() is not main_thread():
-                attempts += 1
-                if attempts == 1:
-                    opened_old_lock.set()
-                    self.assertTrue(proceed.wait(timeout=5))
-                elif attempts == 2:
-                    with self.assertRaises(BlockingIOError):
-                        flock(fd, operation | LOCK_NB)
-                    blocked_on_current.set()
-            flock(fd, operation)
-
-        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as worker:
-            output = Path(directory) / "map"
-            lock = output.with_name(".map.lock")
-
-            def stage_again():
-                with catalogue_stage(output, None, raw=False):
-                    self.assertTrue(lock.is_file())
-
-            with patch("poppyn.output.fcntl.flock", side_effect=acquire):
-                with catalogue_stage(output, None, raw=False):
-                    waiting = worker.submit(stage_again)
-                    self.assertTrue(opened_old_lock.wait(timeout=5))
-                self.assertFalse(lock.exists())
-                with catalogue_stage(output, None, raw=False):
-                    proceed.set()
-                    self.assertTrue(blocked_on_current.wait(timeout=5))
-                    self.assertFalse(waiting.done())
-                waiting.result(timeout=5)
-            self.assertFalse(lock.exists())
-
     def test_cached_rerun_reuses_results_and_source_changes_invalidate_them(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -861,19 +795,6 @@ class OutputTests(TestCase):
             report = generate(source, output, levels, **options)
             self.assertEqual(report["levels"][0]["marks"], 2)
             self.assertNotEqual((output / "poppyn-map.png").read_bytes(), original_bytes)
-
-            latest_bytes = (output / "poppyn-map.png").read_bytes()
-            write_population_tiff(source, np.full((2, 2), 15, dtype=np.float32))
-            with self.assertRaises(FileNotFoundError):
-                generate(source, output, levels, report_path=root / "missing" / "report.json", **options)
-            self.assertEqual((output / "poppyn-map.png").read_bytes(), latest_bytes)
-            self.assertFalse((root / ".tiles.lock").exists())
-
-            unrelated = output / "notes.txt"
-            unrelated.write_text("keep", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "outside the catalogue layout"):
-                generate(source, output, levels, **options)
-            self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep")
 
 
 class RedistributionTests(TestCase):

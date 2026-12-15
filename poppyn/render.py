@@ -146,7 +146,6 @@ def annotate(image, title, subtitle, details, bounds, *, projected_bounds=None,
 
 def write_map(path, image, *, raw, attribution=None):
     metadata = PngImagePlugin.PngInfo()
-    metadata.add_text("poppyn-kind", "raw" if raw else "binary")
     if attribution:
         metadata.add_text("Attribution", attribution)
     image.save(path, bits=_png_bits(image), pnginfo=metadata)
