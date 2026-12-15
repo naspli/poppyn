@@ -1,7 +1,6 @@
 """Generate a Poppyn population map from a WorldPop GeoTIFF."""
 
 import argparse
-from importlib.metadata import version
 import json
 import math
 import os
@@ -29,9 +28,8 @@ from .statics import CONTINENTAL_AREAS, REGIONS
 
 DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
 DEFAULT_OUTPUT = Path("data/output/v4")
-# Retain the former prepare.py digest so existing V4 caches survive rendering changes.
-# Bump this version when this module changes the cached population grids or their metadata.
-POPULATION_CACHE_VERSION = "96df1c300a59cbdccd02f9735116269d816eac0f26e2dcf2e3d3b1cc683b79bb"
+# Bump when a change alters cached population grids or solved maps.
+CACHE_VERSION = 1
 
 
 def pinholes(land, marks):
@@ -143,21 +141,16 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
     cache = ArrayCache(cache_dir, force_rerun)
     population_key = binary_key = ""
     if cache.directory is not None:
-        code = Path(__file__).parent
         population_key = cache_key(
-            [(path.name, file_digest(path)) for path in source.paths], crop.bounds, crop.projection,
-            None if crop.frame is None else crop.frame.metadata(),
-            level.metadata(), np.__version__, version("tifffile"), version("imagecodecs"),
-            file_digest(code / "population.py"), file_digest(code / "projection.py"),
-            file_digest(code / "statics.py"), POPULATION_CACHE_VERSION,
-            file_digest(Path(lakes.__file__)), file_digest(lakes.LAKES_PATH),
-            None if river_file is None else river_file["sha256"],
+            CACHE_VERSION, [(path.name, file_digest(path)) for path in source.paths], crop.projection, crop.bounds,
+            None if crop.frame is None else crop.frame.metadata(), level.width, level.height,
+            file_digest(lakes.LAKES_PATH), None if river_file is None else river_file["sha256"],
         )
         if not raw:
             options = solver_options.copy()
             gpu = options.pop("gpu", None)
-            binary_key = cache_key(population_key, options, file_digest(Path(gpu)) if gpu else "numpy",
-                                   file_digest(code / "redistribution.py"))
+            binary_key = cache_key(population_key, level.people_per_mark, options,
+                                   file_digest(Path(gpu)) if gpu else "numpy")
     population = population_for_run(source, crop, level, cache, population_key, river_polygons)
     west, _, east, _ = population.bounds
     wrap_x = crop.frame is None and math.isclose(east - west, 360, abs_tol=0.0001)
