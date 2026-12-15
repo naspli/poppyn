@@ -22,22 +22,9 @@ COUNTRY_CODES = Path(__file__).with_name("data") / "worldpop_countries.json"
 POSTPASS_URL = "https://postpass.geofabrik.de/api/interpreter"
 
 
-def require_worldpop_source(resolution, city):
-    if resolution == "100m":
-        if city is None:
-            raise ValueError("--resolution 100m requires a city name in --slice")
-        with COUNTRY_CODES.open(encoding="utf-8") as data:
-            code = json.load(data).get(city.country.strip())
-        if code is None:
-            raise ValueError(f"no 2025 WorldPop 100 m file is listed for {city.country}; "
-                             "pass a GeoTIFF path or use the global 1 km file")
-        source, folder = country_source(code)
-    else:
-        source = DEFAULT_SOURCE
-        folder = "0_Mosaicked/v1/1km"
-
-    require_worldpop_files(resolution, [(source, folder)])
-    return source
+def require_worldpop_source():
+    require_worldpop_files("1km", [(DEFAULT_SOURCE, "0_Mosaicked/v1/1km")])
+    return DEFAULT_SOURCE
 
 
 def country_source(code):
@@ -83,17 +70,6 @@ def require_worldpop_mosaic(slice_name, *, slice_bounds, projection, azimuthal):
     sources = [country_source(code) for code in sorted(codes)]
     require_worldpop_files("100m", sources)
     return WorldPopMosaic(tuple(path for path, _ in sources))
-
-
-def require_natural_earth(*paths):
-    missing = [path for path in paths if not path.is_file()]
-    if missing:
-        checkout = quote(str(Path(__file__).resolve().parents[1]))
-        files = " ".join(quote(str(path)) for path in missing)
-        raise FileNotFoundError(
-            "Restore the missing bundled Natural Earth outlines from Git, then rerun Poppyn.\n"
-            f"  git -C {checkout} restore --source=HEAD --worktree -- {files}"
-        )
 
 
 def projected_source_bounds(source, slice_name, slice_bounds, projection, azimuthal):
