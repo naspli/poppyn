@@ -36,11 +36,11 @@ def population_for_run(source, crop, level, cache, key, river_polygons):
     if cached is not None:
         metadata, counts, land = cached
         bounds, total, lake_removed, window, river_removed = json.loads(metadata.item())
-        print("Reusing population estimates from an earlier run.", flush=True)
+        print("Reusing cached population grid.", flush=True)
         return Population(tuple(bounds), total, lake_removed, counts, land, tuple(window),
                           river_removed)
 
-    print("Reading WorldPop estimates and grouping them into map pixels.", flush=True)
+    print("Reading WorldPop estimates into map pixels.", flush=True)
     population = read_population(source, crop, level, river_polygons)
     cache.save(f"population-{key}",
                metadata=np.array(json.dumps([population.bounds, population.population, population.lake_removed,
@@ -53,17 +53,16 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
     cached = cache.load(f"binary-{key}", "marks", "audit")
     if cached is not None:
         marks, audit = cached
-        print(f"Reusing the {level.width:,}-pixel map from an earlier run.", flush=True)
+        print("Reusing cached binary map.", flush=True)
         return marks, json.loads(audit.item())
 
     def progress(passes, overflow, drift):
-        print(f"  After {passes:,} rounds, dense pixels still hold about {overflow * target:,.0f} "
-              f"people above their capacity. The total differs by {drift * target:+,.1f} people "
-              "due to numerical rounding.", flush=True)
+        print(f"  Round {passes:,}: excess {overflow * target:,.0f} people, drift {drift * target:+,.1f} people.",
+              flush=True)
 
     target = level.people_per_mark
-    print(f"Spreading population on the {level.width:,} by {level.height:,} map. "
-          f"One bright pixel represents {target:,} people.", flush=True)
+    print(f"Spreading population on a {level.width:,} × {level.height:,} grid, {target:,} people per bright pixel.",
+          flush=True)
     solved = settle(counts, land, target, wrap_x=wrap_x, progress=progress, **solver_options)
     total = float(counts.sum(dtype=np.float64))
     marks = round_marks(solved.grid, land, math.floor(total / target + 0.5))
@@ -79,8 +78,8 @@ def solve_level(level, counts, land, wrap_x, cache, key, solver_options):
         "populationRoundingResidualPeople": total - number_of_marks * target,
     }
     cache.save(f"binary-{key}", marks=marks, audit=np.array(json.dumps(audit)))
-    print(f"Placed {number_of_marks:,} bright pixels representing about "
-          f"{number_of_marks * target:,} people. Spreading took {solved.seconds:.1f} seconds.", flush=True)
+    print(f"Placed {number_of_marks:,} bright pixels for {number_of_marks * target:,} people "
+          f"after {solved.seconds:.1f} seconds of spreading.", flush=True)
     return marks, audit
 
 
@@ -126,13 +125,11 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
     print(f"Prepared estimates for about {prepared_population:,.0f} people "
           f"in {report['aggregationSeconds']:.1f} seconds.", flush=True)
     if population.lake_removed:
-        print(f"The lake mask removed estimates for {population.lake_removed:,.2f} people in open water.",
-              flush=True)
+        print(f"Lake mask removed {population.lake_removed:,.2f} people in open water.", flush=True)
     if river_file is not None:
         report["riverData"] = river_file
         report["riverPopulationRemovedPeople"] = population.river_removed
-        print(f"The river mask removed estimates for {population.river_removed:,.2f} people in mapped channels.",
-              flush=True)
+        print(f"River mask removed {population.river_removed:,.2f} people in mapped channels.", flush=True)
     projection_metadata = {} if crop.frame is None else crop.frame.metadata()
     if crop.projection == EQUAL_AREA:
         projection_metadata = {"crs": EQUAL_AREA_CRS, "projectedBounds": equal_area_bounds(population.bounds)}
@@ -157,7 +154,7 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
         if not no_coverage.any():
             no_coverage = None
     if raw:
-        print(f"Colouring the {level.width:,} by {level.height:,} map by estimated population.", flush=True)
+        print(f"Colouring a {level.width:,} × {level.height:,} heatmap.", flush=True)
         image, maximum = heatmap_image(counts, display_land, outside=outside, no_coverage=no_coverage)
         metadata.pop("peoplePerMark")
         metadata["maxPeoplePerPixel"] = maximum
@@ -208,7 +205,7 @@ def main():
     grid_size = parser.add_mutually_exclusive_group(required=True)
     grid_size.add_argument("--width", type=int, help="width of the map in pixels")
     grid_size.add_argument("--pixel-size", type=int, metavar="METRES",
-                           help="side length of a Lambert Azimuthal pixel at full resolution, in metres")
+                           help="side length of a Lambert Azimuthal pixel in metres")
     parser.add_argument("--projection", choices=(GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH, LAMBERT_AZIMUTHAL),
                         default=GEOGRAPHIC, help="map grid (default: %(default)s)")
     parser.add_argument("--pop-target", type=int, required=True, help="people represented by one bright pixel")
