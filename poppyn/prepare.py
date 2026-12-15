@@ -16,7 +16,7 @@ from . import basemap, lakes
 from .cache import ArrayCache, cache_key, file_digest
 from .cities import CITY_HALF_SIZE_KM, find_city, normalise
 from .output import staged_output, write_json
-from .population import Population, WorldPopMosaic, level_for_source, read_population
+from .population import Population, Source, level_for_source, read_population
 from .projection import (
     EQUAL_AREA, EQUAL_AREA_CRS, EQUAL_EARTH, GEOGRAPHIC, LAMBERT_AZIMUTHAL,
     EqualEarth, LambertAzimuthal, equal_area_bounds,
@@ -171,13 +171,10 @@ def render_catalogue(staged, source, level, slice_name, projection,
         river_polygons = lakes.read_polygons(rivers)
         river_file = {"sourceFile": rivers.name, "sha256": file_digest(rivers)}
     river_credit = OSM_RIVER_CREDIT if river_file else None
-    source_files = source.paths if isinstance(source, WorldPopMosaic) else (source,)
     if cache.directory is not None:
         code = Path(__file__).parent
-        source_key = ([(path.name, file_digest(path)) for path in source_files] if isinstance(source, WorldPopMosaic)
-                      else file_digest(source))
         population_key = cache_key(
-            source_key, region_bounds, projection,
+            [(path.name, file_digest(path)) for path in source.paths], region_bounds, projection,
             None if azimuthal is None else azimuthal.metadata(),
             level.metadata(), np.__version__, version("tifffile"), version("imagecodecs"),
             file_digest(code / "population.py"), file_digest(code / "projection.py"),
@@ -198,16 +195,13 @@ def render_catalogue(staged, source, level, slice_name, projection,
     wrap_x = earth is None and azimuthal is None and math.isclose(east - west, 360, abs_tol=0.0001)
     report = {
         "slice": slice_name,
+        "sourceFiles": [path.name for path in source.paths],
         "sourceWindow": None if slice_name == "world" else population.window,
         "sourcePopulation": population.population,
         "lakePopulationRemovedPeople": population.lake_removed,
         "aggregationSeconds": monotonic() - start,
         "levels": [],
     }
-    if len(source_files) == 1:
-        report["sourceFile"] = source_files[0].name
-    if isinstance(source, WorldPopMosaic):
-        report["sourceFiles"] = [path.name for path in source_files]
     prepared_population = population.population - population.lake_removed - population.river_removed
     print(f"Prepared estimates for about {prepared_population:,.0f} people "
           f"in {report['aggregationSeconds']:.1f} seconds.", flush=True)
@@ -367,6 +361,8 @@ def main():
                                                          projection=projection, azimuthal=args.get("azimuthal"))
             else:
                 args["source"] = require_worldpop_source()
+        else:
+            args["source"] = Source.from_file(args["source"])
     except ValueError as error:
         parser.error(str(error))
     except OSError as error:
