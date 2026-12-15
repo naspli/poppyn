@@ -56,30 +56,25 @@ class Level:
         }
 
 
-def source_window(source_shape, bounds, slice_name, slice_window, *, slice_bounds=None):
+def source_window(source_shape, bounds, slice_name, *, slice_bounds=None):
     height, width = source_shape
-    if slice_window is None:
-        if slice_name == "world" and slice_bounds is None:
-            return 0, height, 0, width
-        west, south, east, north = slice_bounds or WORLD_SLICES[slice_name]
-        raster_west, raster_south, raster_east, raster_north = bounds
-        cols_per_degree = width / (raster_east - raster_west)
-        rows_per_degree = height / (raster_north - raster_south)
-        # Round subpixel noise from the stored coordinates before snapping outwards.
-        left = max(0, math.floor(round((west - raster_west) * cols_per_degree, 3)))
-        right = min(width, math.ceil(round((east - raster_west) * cols_per_degree, 3)))
-        top = max(0, math.floor(round((raster_north - north) * rows_per_degree, 3)))
-        bottom = min(height, math.ceil(round((raster_north - south) * rows_per_degree, 3)))
-        if not (top < bottom and left < right):
-            raise ValueError(f"named slice {slice_name!r} does not overlap the source raster")
-        return top, bottom, left, right
-    top, bottom, left, right = slice_window
-    if not (0 <= top < bottom <= height and 0 <= left < right <= width):
-        raise ValueError("slice indices must define a non-empty window within the source raster")
+    if slice_name == "world" and slice_bounds is None:
+        return 0, height, 0, width
+    west, south, east, north = slice_bounds or WORLD_SLICES[slice_name]
+    raster_west, raster_south, raster_east, raster_north = bounds
+    cols_per_degree = width / (raster_east - raster_west)
+    rows_per_degree = height / (raster_north - raster_south)
+    # Round subpixel noise from the stored coordinates before snapping outwards.
+    left = max(0, math.floor(round((west - raster_west) * cols_per_degree, 3)))
+    right = min(width, math.ceil(round((east - raster_west) * cols_per_degree, 3)))
+    top = max(0, math.floor(round((raster_north - north) * rows_per_degree, 3)))
+    bottom = min(height, math.ceil(round((raster_north - south) * rows_per_degree, 3)))
+    if not (top < bottom and left < right):
+        raise ValueError(f"named slice {slice_name!r} does not overlap the source raster")
     return top, bottom, left, right
 
 
-def level_for_source(source, max_width, pop_target, *, slice_name, slice_window,
+def level_for_source(source, max_width, pop_target, *, slice_name,
                      slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None):
     if max_width < 1:
         raise ValueError("--width must be positive")
@@ -93,7 +88,7 @@ def level_for_source(source, max_width, pop_target, *, slice_name, slice_window,
             west, south, east, north = azimuthal.bounds
             ratio = (north - south) / (east - west)
         else:
-            window = source_window(page.shape, bounds, slice_name, slice_window, slice_bounds=slice_bounds)
+            window = source_window(page.shape, bounds, slice_name, slice_bounds=slice_bounds)
             top, bottom, left, right = window
             source_width = right - left
             ratio = Fraction(bottom - top, source_width)
@@ -377,7 +372,7 @@ def lambert_source_window(page, bounds, azimuthal):
     columns = list(longitude_windows(west, (east - west) / page.imagewidth, page.imagewidth, azimuthal))
     if not columns:
         raise ValueError("the crop does not overlap the source raster")
-    top, bottom, _, _ = source_window(page.shape, bounds, "projected crop", None,
+    top, bottom, _, _ = source_window(page.shape, bounds, "projected crop",
                                       slice_bounds=(west, south, east, north))
     return (top, bottom, min(left for left, _, _ in columns), max(right for _, right, _ in columns)), columns
 
@@ -493,7 +488,7 @@ def validate_population_page(page):
 
 
 def read_population(source: Path | WorldPopMosaic, level: Level, *,
-                    slice_name="world", slice_window=None, slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
+                    slice_name="world", slice_bounds=None, projection=GEOGRAPHIC, azimuthal=None,
                     river_polygons=None):
     """Stream decoded TIFF tiles once and reduce them directly to the requested level."""
     with open_population_grid(source) as page:
@@ -513,9 +508,9 @@ def read_population(source: Path | WorldPopMosaic, level: Level, *,
             river_mask = WaterMask(bounds, page.shape, river_polygons, shoreline_band=0)
         if azimuthal is not None:
             return read_lambert_population(page, bounds, level, azimuthal, lake_mask, river_mask)
-        window = source_window(page.shape, bounds, slice_name, slice_window, slice_bounds=slice_bounds)
+        window = source_window(page.shape, bounds, slice_name, slice_bounds=slice_bounds)
         first_row, last_row, first_column, last_column = window
-        if slice_window is not None or slice_bounds is not None or slice_name != "world":
+        if slice_bounds is not None or slice_name != "world":
             bounds = window_bounds(page, bounds, window)
         source_shape = (last_row - first_row, last_column - first_column)
         earth = EqualEarth(bounds, world=slice_name == "world") if projection == EQUAL_EARTH else None

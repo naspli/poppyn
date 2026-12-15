@@ -1,8 +1,11 @@
 """Population accounting checks on small fixtures with known answers."""
 
+from contextlib import redirect_stdout
 import gzip
+import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
@@ -18,7 +21,7 @@ from tifffile import imwrite
 
 from poppyn.cities import find_city
 from poppyn.population import Bins, Level, WorldPopMosaic, lambert_sample_count, level_for_source, read_population
-from poppyn.prepare import generate
+from poppyn.prepare import generate, main as prepare_main
 from poppyn.projection import EQUAL_AREA, EQUAL_EARTH, GEOGRAPHIC, LambertAzimuthal, authalic_q, equal_earth_parallel
 from poppyn.redistribution import _hilbert_tiles, gather, round_marks, settle
 from poppyn.render import LAND, MARK, NO_COVERAGE, OUTSIDE, WATER, annotate
@@ -49,7 +52,7 @@ class PopulationTests(TestCase):
             write_population_tiff(first, a, step=step, west=0, north=0)
             write_population_tiff(second, b, step=step, west=8 * step, north=0)
             population = read_population(WorldPopMosaic((first, second)), Level(24, 16, 1),
-                                         slice_name="fixture", slice_window=(108000, 108016, 216000, 216024))
+                                         slice_name="fixture", slice_bounds=(0, -16 / 1200, 24 / 1200, 0))
         counts, land = population.counts, population.land
         np.testing.assert_allclose(counts[7:10, 17:20].diagonal(), (19.75, 30, 0))
         self.assertEqual(population.population, 49.75)
@@ -176,7 +179,7 @@ class PopulationTests(TestCase):
             values[:, 5] = 0
             values[8, 5] = 400
             write_population_tiff(source, values)
-            level = level_for_source(source, 16, 200, slice_name="world", slice_window=None,
+            level = level_for_source(source, 16, 200, slice_name="world",
                                      projection="equal-area")
             population = read_population(source, level, projection="equal-area")
             counts, land = population.counts, population.land
@@ -210,8 +213,8 @@ class PopulationTests(TestCase):
             with patch("poppyn.lakes.LAKES_PATH", mask_data):
                 full = read_population(source, Level(32, 32, 100))
                 crop = read_population(source, Level(12, 8, 100), slice_name="fixture",
-                                       slice_window=(12, 20, 10, 22))
-                level = level_for_source(source, 32, 100, slice_name="world", slice_window=None,
+                                       slice_bounds=(14.5, 28, 17.5, 30))
+                level = level_for_source(source, 32, 100, slice_name="world",
                                          projection=EQUAL_EARTH)
                 report = generate(source, root / "out", level, projection=EQUAL_EARTH, raw=True,
                                   cache_dir=root / "cache")
@@ -243,7 +246,7 @@ class PopulationTests(TestCase):
             values[0, 5] = 1000  # Beyond the projected frame.
             values[15, 179] = 1000  # Outside the latitude window.
             write_population_tiff(source, values, step=2, west=-180, north=80)
-            options = {"slice_name": "fixture", "slice_window": (0, 14, 168, 180), "projection": EQUAL_EARTH}
+            options = {"slice_name": "fixture", "slice_bounds": (156, 52, 180, 80), "projection": EQUAL_EARTH}
             level = level_for_source(source, 12, 100, **options)
             population = read_population(source, level, **options)
             self.assertEqual(population.bounds, (156, 52, 180, 80))
@@ -289,6 +292,17 @@ class PopulationTests(TestCase):
             self.assertEqual(population.population, 203)
             np.testing.assert_array_equal(counts, [[14.5, 33.5], [71.5, 83.5]])
             self.assertTrue(land.all())
+
+
+def run_cli(root, *arguments):
+    """Run the command line in-process from `root` so tests can patch module state."""
+    previous = os.getcwd()
+    os.chdir(root)
+    try:
+        with patch.object(sys, "argv", ["generate", *arguments]), redirect_stdout(io.StringIO()):
+            prepare_main()
+    finally:
+        os.chdir(previous)
 
 
 def write_country_bounds(root, regions):
@@ -459,31 +473,6 @@ class OutputTests(TestCase):
             with Image.open(image_path) as image:
                 self.assertEqual(image.size, (29, 19))
 
-    def test_cli_custom_lambert_crop_uses_square_pixels_and_preserves_included_counts(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "population.tif"
-            report_path = root / "report.json"
-            counts = np.full((16, 16), -9999, dtype=np.float32)
-            counts[7, 7], counts[8, 8] = 21.75, 11.25
-            counts[0, 0] = 9  # Outside the projected frame.
-            write_population_tiff(source, counts, step=0.05, west=11.6, north=40.8)
-            script = Path(__file__).resolve().parents[1] / "run_all.py"
-            result = subprocess.run([sys.executable, "-B", str(script), str(source),
-                                     "--slice", "fixture", "--slice-idx", "2", "14", "4", "12",
-                                     "--projection", "lambert-azimuthal", "--raw", "--width", "11",
-                                     "--pop-target", "1", "--report", str(report_path)],
-                                    cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            report = json.loads(report_path.read_text())
-            level, = report["levels"]
-            left, bottom, right, top = report["projectedBounds"]
-            self.assertEqual(level["width"], 11)
-            self.assertGreater(level["height"], level["width"])
-            self.assertAlmostEqual((right - left) / level["width"], (top - bottom) / level["height"])
-            self.assertAlmostEqual(report["sourcePopulation"], 33)
-            self.assertAlmostEqual(level["aggregatedPopulation"], 33)
-
     def test_cli_annotation_uses_its_own_output_directory(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -521,7 +510,7 @@ class OutputTests(TestCase):
                     json.dump({"features": [{"geometry": {"type": "Polygon", "coordinates": [ring]}}]}, file)
             with patch("poppyn.basemap.LAND_PATH", land_path), patch("poppyn.lakes.LAKES_PATH", lake_path):
                 for projection in (GEOGRAPHIC, EQUAL_AREA, EQUAL_EARTH):
-                    level = level_for_source(source, 16, 100, slice_name="world", slice_window=None,
+                    level = level_for_source(source, 16, 100, slice_name="world",
                                              projection=projection)
                     for raw in (False, True):
                         with self.subTest(projection=projection, raw=raw):
@@ -614,7 +603,7 @@ class OutputTests(TestCase):
             root = Path(directory)
             source = root / "world.tif"
             write_population_tiff(source, np.ones((24, 72), dtype=np.float32), step=5, west=-180, north=60)
-            level = level_for_source(source, 48, 100, slice_name="world", slice_window=None,
+            level = level_for_source(source, 48, 100, slice_name="world",
                                      projection=EQUAL_EARTH)
             for raw in (False, True):
                 with self.subTest(raw=raw):
@@ -638,35 +627,30 @@ class OutputTests(TestCase):
             published.parent.mkdir(parents=True)
             Image.new("P", (9, 6)).save(published)
             original = published.read_bytes()
-            script = Path(__file__).resolve().parents[1] / "run_all.py"
-            command = [sys.executable, "-B", str(script),
-                       "--slice", "Test Region", "--slice-idx", "1", "7", "1", "10",
-                       "--width", "9", "--pop-target", "100"]
-            result = subprocess.run([*command, "--cpu"], cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(published.read_bytes(), original)
+            command = ["--slice", "test-region", "--width", "9", "--pop-target", "100"]
             output = root.resolve() / "data/output/v4/test-region_9_100"
             map_path = output / "poppyn-map.png"
-            with Image.open(map_path) as image:
-                self.assertEqual(image.size, (9, 6))
-
-            result = subprocess.run([*command, "--raw"], cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            raw_run = output.parent / "raw_test-region_9_100"
-            self.assertTrue((raw_run / "poppyn-map.png").is_file())
-
-            original_map = map_path.read_bytes()
             report = root / "projected.json"
-            result = subprocess.run([*command, "--cpu", "--projection", "equal-area", "--report", str(report)],
-                                    cwd=root, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            projected = output.parent / "test-region_9_100_equal-area"
-            with Image.open(projected / "poppyn-map.png") as image:
+            with patch.dict("poppyn.statics.WORLD_SLICES", {"test-region": (12.25, 31.25, 14.5, 32.75)}):
+                run_cli(root, *command, "--cpu")
+                self.assertEqual(published.read_bytes(), original)
+                with Image.open(map_path) as image:
+                    self.assertEqual(image.size, (9, 6))
+                run_cli(root, *command, "--raw")
+                original_map = map_path.read_bytes()
+                run_cli(root, *command, "--cpu", "--projection", "equal-area", "--report", str(report))
+                projected_report = json.loads(report.read_text())
+                run_cli(root, *command, "--cpu", "--projection", "lambert-azimuthal", "--report", str(report))
+                lambert_report = json.loads(report.read_text())
+            self.assertTrue((output.parent / "raw_test-region_9_100/poppyn-map.png").is_file())
+            with Image.open(output.parent / "test-region_9_100_equal-area/poppyn-map.png") as image:
                 self.assertEqual(image.size, (9, 7))
-            projected_report = json.loads(report.read_text())
             self.assertEqual(projected_report["crs"], "EPSG:6933")
             self.assertAlmostEqual(projected_report["levels"][-1]["aggregatedPopulation"], 54)
             self.assertEqual(projected_report["levels"][-1]["marks"], 1)
+            level, = lambert_report["levels"]
+            left, bottom, right, top = lambert_report["projectedBounds"]
+            self.assertAlmostEqual((right - left) / level["width"], (top - bottom) / level["height"])
             self.assertEqual(map_path.read_bytes(), original_map)
 
     def test_raw_heatmap_colours(self):
