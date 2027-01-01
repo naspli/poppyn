@@ -22,17 +22,13 @@ REGIONS = {
 
 # Overlapping crops for broad geographic coverage. Choose an export scale separately.
 CONTINENTAL_AREAS = {
-    "africa": (-26, -36, 58, 38),
-    "australia": (112, -44, 154, -10),
-    "east-asia": (73, 17, 150, 55),
-    "europe": (-33, 34, 66, 82),
-    "indian-subcontinent": (60, -1, 98, 38),
-    "north-america": (-180, 5, -48, 84),
-    "north-asia": (55, 48, 180, 79),
-    "south-america": (-83, -57, -34, 14),
-    "southeast-asia": (91, -12, 142, 29),
-    "southwest-pacific": (140, -49, 180, 8),
-    "west-and-central-asia": (25, 10, 88, 58),
+    "africa": (-30, -39, 62, 41),
+    "east-asia": (92, 5, 150, 58),
+    "europe": (-20, 34, 53, 72),
+    "north-america": (-138, 11, -56, 74),
+    "oceania": (94, -49, 191, 8),  # East bound is 169°W, across the antimeridian.
+    "south-asia": (42, -3, 105, 47),
+    "south-america": (-87, -61, -30, 18),
 }
 
 WORLD_SLICES = REGIONS | CONTINENTAL_AREAS
@@ -43,5 +39,4 @@ SLICE_TITLES = {
     "gulf-of-guinea": "Gulf of Guinea",
     "java-and-bali": "Java and Bali",
     "rhine-meuse": "Rhine–Meuse",
-    "west-and-central-asia": "West and Central Asia",
 }

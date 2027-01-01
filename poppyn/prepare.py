@@ -27,8 +27,9 @@ from .statics import CONTINENTAL_AREAS, REGIONS
 
 DEFAULT_GPU = Path(".pixi/poppyn-redistribute")
 DEFAULT_OUTPUT = Path("data/output/v4")
+NODATA_SPILL_PIXELS = 2
 # Bump when a change alters cached population grids or solved maps.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 def population_for_run(source, crop, level, cache, key, river_polygons):
@@ -109,7 +110,8 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
             options = solver_options.copy()
             gpu = options.pop("gpu", None)
             binary_key = cache_key(population_key, level.people_per_mark, options,
-                                   file_digest(Path(gpu)) if gpu else "numpy")
+                                   file_digest(Path(gpu)) if gpu else "numpy", file_digest(basemap.LAND_PATH),
+                                   NODATA_SPILL_PIXELS)
     population = population_for_run(source, crop, level, cache, population_key, river_polygons)
     west, _, east, _ = population.bounds
     wrap_x = crop.frame is None and math.isclose(east - west, 360, abs_tol=0.0001)
@@ -163,7 +165,24 @@ def generate(source, output, crop, level, *, raw=False, annotated=False, colour_
         subtitle = "WorldPop population estimates"
         lines = [f"Log scale from 0 to {maximum:,.1f} people per pixel."]
     else:
-        marks, audit = solve_level(level, counts, land, wrap_x, cache, binary_key, solver_options)
+        # Extend eligibility from overfull pixels through adjacent land.
+        edge = counts > level.people_per_mark
+        spill_land = display_land if outside is None else display_land & ~outside
+        eligible = land.copy()
+        for _ in range(NODATA_SPILL_PIXELS):
+            neighbours = np.zeros_like(land)
+            neighbours[1:, :] |= edge[:-1, :]
+            neighbours[:-1, :] |= edge[1:, :]
+            neighbours[:, 1:] |= edge[:, :-1]
+            neighbours[:, :-1] |= edge[:, 1:]
+            if wrap_x:
+                neighbours[:, 0] |= edge[:, -1]
+                neighbours[:, -1] |= edge[:, 0]
+            edge = neighbours & spill_land
+            eligible |= edge
+        marks, audit = solve_level(level, counts, eligible, wrap_x, cache, binary_key, solver_options)
+        if no_coverage is not None:
+            no_coverage &= ~marks
         image = binary_image(display_land, marks, outside=outside, no_coverage=no_coverage)
         title = f"People As Pixels: {crop.title}"
         subtitle = f"One pixel for every {level.people_per_mark:,} people"
