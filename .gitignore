@@ -5,5 +5,3 @@ __pycache__/
 *.py[cod]
 /data/raw/
 /data/cache/
-/data/output/v3/
-/data/output/v4/
