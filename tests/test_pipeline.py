@@ -112,12 +112,13 @@ class PopulationTests(TestCase):
         projection = LambertAzimuthal(0, 52, 50_000)
         longitude_step = math.radians(1 / 1200)
         latitude_edges = authalic_q(np.array([52, 52 - 1 / 1200]))
-        coarse, fine = Level(200, 200, 1), Level(1000, 1000, 1)
+        coarse, fine = Level(200, 200, 1), Level(400, 400, 1)
         coarse_samples = lambert_sample_count(projection, latitude_edges, longitude_step, coarse)
         fine_samples = lambert_sample_count(projection, latitude_edges, longitude_step, fine)
         self.assertEqual(coarse_samples, 4)
         self.assertGreater(fine_samples, coarse_samples)
-        self.assertGreaterEqual(fine_samples * 100 / 16, 93)  # A 3-arc-second cell spans about 93 m north to south.
+        self.assertGreaterEqual(fine_samples * 250 / 16, 93)  # A 3-arc-second cell spans about 93 m north to south.
+        self.assertEqual(lambert_sample_count(projection, latitude_edges, longitude_step, Level(4000, 4000, 1)), 8)
 
     def test_lambert_whole_and_boundary_cells(self):
         with TemporaryDirectory() as directory:

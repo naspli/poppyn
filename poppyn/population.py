@@ -18,6 +18,7 @@ from .projection import (
 
 WORLDPOP_100M_SPACING = 1 / 1200
 LAMBERT_SAMPLE_SPACING_FRACTION = 1 / 16
+LAMBERT_MAX_SAMPLES = 8
 
 
 @dataclass(frozen=True)
@@ -393,7 +394,7 @@ def lambert_sample_count(azimuthal, latitude_edges_q, longitude_step, level):
     sample_spacing = cell_size * LAMBERT_SAMPLE_SPACING_FRACTION
     source_cell_size = azimuthal.source_cell_spacing(latitude_edges_q, longitude_step)
     # Keep the grid even so a boundary through a source cell's centre splits it symmetrically.
-    return max(4, 2 * math.ceil(source_cell_size / (2 * sample_spacing)))
+    return min(LAMBERT_MAX_SAMPLES, max(4, 2 * math.ceil(source_cell_size / (2 * sample_spacing))))
 
 
 def read_lambert_population(source, level, azimuthal, lake_mask, river_mask):
